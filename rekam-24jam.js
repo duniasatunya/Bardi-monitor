@@ -50,7 +50,7 @@ function listDrivesWindows() {
   });
 }
 
-function createRecorder24({ log, rootDir, ffmpegPath, listCams, getCamera, settingsFile, driveProvider, timing, rtspTransport = 'tcp' }) {
+function createRecorder24({ log, rootDir, ffmpegPath, listCams, getCamera, settingsFile, driveProvider, timing, rtspTransport = 'tcp', shouldShare = () => false }) {
   const T = Object.assign({ tickMs: 3000, reconcileMs: 10000, driveMs: 30000, rotateMs: 120000, stallSec: 20, lostSec: 60, authRetryMs: 600000, ioTimeoutMs: 8000 }, timing || {});
   const sFile = settingsFile || path.join(rootDir, 'rekam-pengaturan.json');
   const S = loadSettings(sFile, log);
@@ -128,7 +128,7 @@ function createRecorder24({ log, rootDir, ffmpegPath, listCams, getCamera, setti
   }
 
   // ---------- Per kamera ----------
-  const mkCam = (c) => ({ id: c.id, name: c.name, rtsp: null, proc: null, killing: false, starting: false, busy: false, state: 'menyambung', hadData: false, lastDataAt: 0, since: Date.now(), startedAt: 0, nextTryAt: 0, fails: 0, authUntil: 0, err: '', lostLogged: false, lostAt: 0, sig: '', lastSize: 0, samples: [], gaps: [], gapDay: dayOf(Date.now()), camDir: null, outMount: null, lastSeg: null, noInfoLogged: false });
+  const mkCam = (c) => ({ id: c.id, name: c.name, rtsp: null, proc: null, killing: false, starting: false, busy: false, state: 'menyambung', hadData: false, lastDataAt: 0, since: Date.now(), startedAt: 0, nextTryAt: 0, fails: 0, authUntil: 0, err: '', lostLogged: false, lostAt: 0, sig: '', lastSize: 0, samples: [], gaps: [], gapDay: dayOf(Date.now()), camDir: null, outMount: null, lastSeg: null, noInfoLogged: false, subs: new Set(), shareOn: false });
 
   function pickProfile(profiles) {
     const all = (profiles || []).filter((p) => p && p.rtsp);
@@ -164,13 +164,22 @@ function createRecorder24({ log, rootDir, ffmpegPath, listCams, getCamera, setti
     const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', ...(isRtsp ? ['-rtsp_transport', rtspTransport, '-fflags', '+genpts+discardcorrupt', '-use_wallclock_as_timestamps', '1'] : ['-re', '-stream_loop', '-1']),
       '-i', url, '-map', '0:v:0', ...(withAudio ? ['-map', '0:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '32k', '-ac', '1'] : ['-c', 'copy', '-an']), '-f', 'segment', '-segment_time', String(S.segmenDetik), '-segment_atclocktime', '1', '-reset_timestamps', '1', '-strftime', '1', '-strftime_mkdir', '1',
       path.join(R.camDir, '%Y-%m-%d', '%H-%M-%S.ts')];
+    // Bagikan stream besar (mis. untuk vMix): keluaran kedua ke pipa, jadi kamera tetap ditarik SEKALI saja.
+    let share = false; try { share = isRtsp && !!shouldShare(R.id); } catch (_) { share = false; }
+    if (share) args.push('-map', '0:v:0', '-c:v', 'copy', ...(withAudio ? ['-map', '0:a:0?', '-c:a', 'aac', '-b:a', '64k', '-ac', '1'] : ['-an']), '-f', 'mpegts', '-mpegts_flags', '+resend_headers', '-flush_packets', '1', 'pipe:1');
     let p, err = '';
-    try { p = spawn(findFfmpeg(), args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); } catch (e) { R.err = e.message; return false; }
-    R.proc = p; R.killing = false; R.startedAt = Date.now(); R.outMount = target.mount;
+    try { p = spawn(findFfmpeg(), args, { windowsHide: true, stdio: ['ignore', share ? 'pipe' : 'ignore', 'pipe'] }); } catch (e) { R.err = e.message; return false; }
+    R.proc = p; R.killing = false; R.startedAt = Date.now(); R.outMount = target.mount; R.shareOn = share;
+    if (share) p.stdout.on('data', (chunk) => { // selalu dibaca (walau tanpa penonton) supaya ffmpeg tidak pernah tertahan
+      for (const res of R.subs) {
+        if (res.writableLength > 4 * 1024 * 1024) { R.subs.delete(res); try { res.destroy(); } catch (_) {} continue; } // penonton terlalu lambat
+        try { res.write(chunk); } catch (_) {}
+      }
+    });
     p.stderr.on('data', (d) => { err += d; if (err.length > 4000) err = err.slice(-2000); });
     p.on('error', (e) => { R.err = e.code === 'ENOENT' ? 'ffmpeg tidak ditemukan' : e.message; if (R.proc === p) R.proc = null; });
     p.on('exit', () => {
-      if (R.proc === p) R.proc = null;
+      if (R.proc === p) { R.proc = null; R.shareOn = false; for (const res of R.subs) { try { res.end(); } catch (_) {} } R.subs.clear(); }
       const e = scrubUrl(err).trim();
       if (withAudio && !R.killing && Date.now() - R.startedAt < 20000 && e && !/401|Unauthorized|No such file|Permission denied|I\/O error|Connection (refused|timed out)|timed out|No route/i.test(e)) { R.noAudio = true; log('WARN', `Rekaman 24 jam ${R.name}: suara kamera tidak bisa direkam, lanjut merekam tanpa suara.`); }
       if (e) R.err = e.split(/\r?\n/).slice(-2).join(' | ').slice(0, 200);
@@ -398,7 +407,20 @@ function createRecorder24({ log, rootDir, ffmpegPath, listCams, getCamera, setti
   }
   function stop() { stopped = true; for (const t of timers) clearInterval(t); timers = []; if (ready) logEvent('program-berhenti', null); for (const R of cams.values()) killFfmpeg(R); }
 
-  return { start, stop, statusList, storage, segments, segmentPath, hariAda, events, kejadianTerbaru, rotate, settings: S, _debug: { cams, get target() { return target; }, refreshDrives } };
+  // Penonton stream besar bersama (vMix). false = belum bisa (perekam tidak jalan / berbagi belum aktif untuk kamera ini).
+  function shareSubscribe(id, req, res) {
+    const R = cams.get(String(id));
+    if (!R || !R.proc || R.killing || !R.shareOn || !R.lastDataAt || Date.now() - R.lastDataAt > 30000) return false;
+    res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    R.subs.add(res);
+    const gone = () => { R.subs.delete(res); };
+    req.on('close', gone); res.on('close', gone);
+    return true;
+  }
+  // Terapkan perubahan berbagi: perekam kamera ini dimulai ulang sekali (jeda rekaman beberapa detik).
+  function reshare(id) { const R = cams.get(String(id)); if (R && R.proc) killFfmpeg(R); }
+  const shareState = (id) => { const R = cams.get(String(id)); return R ? { recording: R.state === 'merekam', sharing: !!R.shareOn, viewers: R.subs.size } : null; };
+  return { start, stop, statusList, shareSubscribe, reshare, shareState, storage, segments, segmentPath, hariAda, events, kejadianTerbaru, rotate, settings: S, _debug: { cams, get target() { return target; }, refreshDrives } };
 }
 
 module.exports = { createRecorder24, listDrivesWindows };

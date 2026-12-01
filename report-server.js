@@ -15,6 +15,7 @@ const { attachRealtimeWs } = require('./onvif-ws');
 const { createOnvifLive } = require('./onvif-live');
 const { createRecorder24 } = require('./rekam-24jam');
 const { createRekamanApi } = require('./rekaman-api');
+const vmixMod = require('./vmix');
 const UIKIT = require('./ui-kit');
 
 // ---------- password & sesi ----------
@@ -248,7 +249,9 @@ function startReportServer(opts) {
   onvif.start();
   const onvifLive = createOnvifLive({ log, rootDir: dir, ffmpegPath: opts.ffmpegPath, getCamera: (id) => onvif.liveInfo(id), tmpBase: opts.onvifLiveTmp, rtspTransport: opts.onvifRtspTransport });
   // Rekaman 24 jam ke hardisk (pengaturan: rekam-pengaturan.json; "aktif": false untuk mematikan).
-  const rekam24 = createRecorder24({ log, rootDir: dir, ffmpegPath: opts.ffmpegPath, listCams: () => onvif.list().map((c) => ({ id: c.id, name: c.name })), getCamera: (id) => onvif.liveInfo(id), rtspTransport: opts.onvifRtspTransport });
+  const vmix = vmixMod.createVmixStore(dir);
+  const VMIX_PAGE = vmixMod.page();
+  const rekam24 = createRecorder24({ log, rootDir: dir, ffmpegPath: opts.ffmpegPath, listCams: () => onvif.list().map((c) => ({ id: c.id, name: c.name })), getCamera: (id) => onvif.liveInfo(id), rtspTransport: opts.onvifRtspTransport, shouldShare: (id) => vmix.sharing(id) });
   if (!opts.noRekam24) rekam24.start();
   // Perekam kejadian lama (onvif-incident.js) tidak dijalankan lagi: diganti rekaman 24 jam. Objek ini hanya penghubung supaya halaman Kamera/Kejadian tetap jalan:
   // status & Mbps diambil dari perekam 24 jam; kejadian kamera putus/tersambung dari catatannya; tidak ada klip terpisah (rekamannya ada di rekaman penuh).
@@ -367,6 +370,18 @@ function startReportServer(opts) {
         return send(res, 200, 'text/html; charset=utf-8', printPage({ status: statusData(), summary: buildSummary(events, floors, 168, loadFloorEntries(floorsFile)), events: events.slice(-200).reverse(), now: new Date().toLocaleString('id-ID') }));
       }
 
+      // Link vMix: tanpa login, tapi wajib kunci + alamat lokal/Tailscale. /vmix/<id>.ts?q=main|sub&k=KUNCI
+      if (p.startsWith('/vmix/') && req.method === 'GET') {
+        const m = /^\/vmix\/([0-9a-f]{8})\.ts$/.exec(p);
+        if (!m || !vmixMod.localIp(ip) || !vmix.keyOk(url.searchParams.get('k'))) return send(res, 403, 'text/plain; charset=utf-8', 'Forbidden');
+        const id = m[1];
+        if (url.searchParams.get('q') === 'main') {
+          if (vmix.sharing(id) && rekam24.shareSubscribe(id, req, res)) return;
+          if (vmix.sharing(id)) return send(res, 503, 'text/plain; charset=utf-8', 'Perekam belum mengirim gambar kamera ini. Coba lagi sebentar.');
+          return onvifLive.relay(id, 'main', req, res, true); // berbagi belum dinyalakan: tarik langsung (kamera bisa menolak kalau sedang direkam)
+        }
+        return onvifLive.relay(id, 'sub', req, res, true);
+      }
       if (!authed) {
         if (p.startsWith('/api/')) return send(res, 401, 'application/json', '{"error":"login"}');
         return redirect(res, '/login');
@@ -470,6 +485,20 @@ function startReportServer(opts) {
         const f = m && onvifLive.file(m[1], m[2]);
         if (!f) return send(res, 404, 'text/plain; charset=utf-8', 'Tidak ada');
         return send(res, 200, f.type, f.body);
+      }
+      if (p === '/vmix') return send(res, 200, 'text/html; charset=utf-8', VMIX_PAGE);
+      if (p === '/api/vmix' && req.method === 'GET') return json(res, { ok: true, key: vmix.key, cams: onvif.list().map((c) => ({ id: c.id, name: c.name, host: c.host, share: vmix.sharing(c.id), rec: rekam24.shareState(c.id) })) });
+      if (p === '/api/vmix/share' || p === '/api/vmix/rekey') {
+        if (req.method !== 'POST') return send(res, 405, 'text/plain; charset=utf-8', 'Gunakan POST');
+        const origin = req.headers.origin;
+        if (origin) { let okOrigin = false; try { okOrigin = new URL(origin).host === req.headers.host; } catch (_) {} if (!okOrigin) return send(res, 403, 'text/plain; charset=utf-8', 'Forbidden'); }
+        if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) return send(res, 415, 'text/plain; charset=utf-8', 'Harus JSON');
+        let body; try { body = await readJson(req); } catch (e) { return json(res, { ok: false, error: 'Data tidak valid.' }); }
+        if (p === '/api/vmix/rekey') { vmix.newKey(); log('INFO', `Link vMix: kunci diganti dari ${ip}`); return json(res, { ok: true }); }
+        const id = String(body.id || '');
+        if (!onvif.list().some((c) => c.id === id)) return json(res, { ok: false, error: 'Kamera tidak ditemukan.' });
+        if (vmix.setShare(id, !!body.on)) { rekam24.reshare(id); log('INFO', `Link vMix: berbagi stream besar ${body.on ? 'dinyalakan' : 'dimatikan'} untuk ${id} dari ${ip}`); }
+        return json(res, { ok: true });
       }
       if (p === '/api/onvif/cameras') return json(res, { libOk: onvif.libOk(), libMessage: onvif.libMessage(), cameras: onvif.list(), recorder: incident.statusList().map((r) => ({ id: r.id, rate: r.rate })) });
       if (p === '/api/onvif/save' || p === '/api/onvif/delete' || p === '/api/onvif/test' || p === '/api/onvif/scan' || p === '/api/onvif/sweep' || p === '/api/onvif/discover' || p === '/api/onvif/live/start' || p === '/api/onvif/live/stop' || p === '/api/onvif/diag' || p === '/api/onvif/ptz') {

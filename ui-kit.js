@@ -507,6 +507,7 @@ const commonSheets = `
 <div class="sh-h"><h2 id="shMoreT">Lainnya</h2><button class="ib flat" type="button" data-close aria-label="Tutup">${icon('x')}</button></div>
 <div class="sh-b"><div class="rows">
 <a class="rowi" href="/klip">${icon('clip', 'l')}<span class="grow"><span class="t1">Papan klip</span><span class="t2">Titip teks dan catatan</span></span>${icon('next', 's')}</a>
+<a class="rowi" href="/vmix">${icon('live', 'l')}<span class="grow"><span class="t1">Link vMix</span><span class="t2">Stream bersih per kamera untuk vMix</span></span>${icon('next', 's')}</a>
 <a class="rowi" href="/layar" target="_blank" rel="noopener">${icon('monitor', 'l')}<span class="grow"><span class="t1">Lihat layar PC</span><span class="t2">Buka di tab baru (hanya melihat)</span></span>${icon('next', 's')}</a>
 <button class="rowi" type="button" id="moreUpd">${icon('update', 'l')}<span class="grow"><span class="t1">Pembaruan</span><span class="t2" id="moreUpdV">Cek versi terbaru dari GitHub</span></span>${icon('next', 's')}</button>
 <button class="rowi" type="button" id="moreRst">${icon('refresh', 'l')}<span class="grow"><span class="t1" id="moreRstT">Mulai ulang program</span><span class="t2" id="moreRstS">Tutup lalu jalankan lagi otomatis (rekaman terputus sebentar)</span></span></button>
