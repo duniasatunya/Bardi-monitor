@@ -42,6 +42,62 @@ function cleanInput(inp, { needPassword }) {
   return { v: { name, floor, host, port, username, password }, errs };
 }
 
+// ---------- kamera RTSP langsung (tanpa ONVIF) ----------
+// Alamat disimpan TANPA username/password; kalau alamat yang diisi memuat user:pass@, keduanya dipisah
+// (password disimpan terenkripsi seperti kamera ONVIF).
+function cleanRtsp(inp) {
+  const name = String((inp && inp.name) || '').trim().slice(0, 60);
+  const floor = String((inp && inp.floor) || '').trim().slice(0, 30);
+  const raw = String((inp && inp.rtspUrl) || '').trim().slice(0, 300);
+  const transport = String((inp && inp.transport) || 'tcp').toLowerCase() === 'udp' ? 'udp' : 'tcp';
+  const errs = [];
+  let u = null;
+  try { u = new URL(raw); } catch (_) { u = null; }
+  if (!u || u.protocol !== 'rtsp:') { errs.push('Alamat RTSP harus diawali rtsp://, contoh rtsp://192.168.18.29/stream/1'); return { v: null, errs }; }
+  if (!isPrivateIPv4(u.hostname)) errs.push('IP di alamat RTSP harus alamat jaringan lokal, contoh 192.168.18.29.');
+  const port = u.port ? parseInt(u.port, 10) : 554;
+  let username = '', password = '';
+  try { username = decodeURIComponent(u.username || ''); password = decodeURIComponent(u.password || ''); } catch (_) { username = u.username; password = u.password; }
+  u.username = ''; u.password = ''; u.hash = '';
+  return { v: { name, floor, host: u.hostname, port, rtspUrl: u.toString(), transport, username: username.slice(0, 64), password: password.slice(0, 128) }, errs };
+}
+const withUser = (url, user) => { try { const u = new URL(url); if (user) u.username = user; return u.toString(); } catch (_) { return url; } };
+
+// Cek ringan: minta keterangan stream (DESCRIBE) tanpa membuka sesi video, jadi tidak memakan jatah sambungan kamera.
+function rtspCheck({ url, username, password }, timeoutMs = PROBE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    let u; try { u = new URL(url); } catch (_) { return resolve({ ok: false, kind: 'other', error: 'Alamat RTSP tidak valid.', detail: '', ms: 0 }); }
+    const host = u.hostname; const port = u.port ? parseInt(u.port, 10) : 554;
+    const s = net.connect({ host, port }); let buf = ''; let done = false;
+    const fin = (r) => { if (done) return; done = true; clearTimeout(hard); try { s.destroy(); } catch (_) {} r.ms = Date.now() - t0; resolve(r); };
+    const hard = setTimeout(() => fin({ ok: false, ...mapError({ code: 'ETIMEDOUT', message: 'timeout' }) }), timeoutMs);
+    const judge = () => {
+      const m = /^RTSP\/1\.\d (\d{3})([^\r\n]*)/.exec(buf);
+      if (!m) return fin({ ok: false, kind: 'notrtsp', error: 'Alamat itu menjawab tapi bukan RTSP. Periksa IP dan port.', detail: buf.slice(0, 200) });
+      const code = parseInt(m[1], 10); const why = (m[1] + m[2]).trim();
+      const body = buf.split(/\r?\n\r?\n/).slice(1).join('\n');
+      const codec = /rtpmap:\d+ (H26[45]|HEVC)/i.exec(body);
+      const prof = { token: 'rtsp', name: 'RTSP', codec: codec ? codec[1].toUpperCase().replace('HEVC', 'H265') : null, width: null, height: null, fps: null, bitrateKbps: null, rtsp: url };
+      if (code === 200) return fin({ ok: true, info: { model: 'RTSP langsung' }, profiles: [prof] });
+      if (code === 401 && username) return fin({ ok: true, info: { model: 'RTSP langsung (pakai login)' }, profiles: [prof] }); // login dicek ffmpeg saat menarik video
+      if (code === 401) return fin({ ok: false, kind: 'rtsp-login', error: 'Kamera minta username/password untuk alamat ini. Tulis di alamatnya: rtsp://user:password@IP/path', detail: why });
+      if (code === 404) return fin({ ok: false, kind: 'rtsp-path', error: 'Path stream tidak ada di kamera (404). Periksa bagian setelah IP, misalnya /stream/1.', detail: why });
+      return fin({ ok: false, kind: 'rtsp-ditolak', error: 'Kamera menolak alamat ini (' + why + ').', detail: why });
+    };
+    s.setTimeout(timeoutMs, () => fin({ ok: false, ...mapError({ code: 'ETIMEDOUT', message: 'timeout' }) }));
+    s.on('connect', () => s.write('DESCRIBE ' + url + ' RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\nUser-Agent: BardiMonitor\r\n\r\n'));
+    s.on('data', (d) => {
+      buf += d.toString('latin1'); if (buf.length > 16384) return judge();
+      const end = buf.indexOf('\r\n\r\n'); if (end < 0) return;
+      const len = /\r\ncontent-length:\s*(\d+)/i.exec(buf.slice(0, end));
+      if (!len || buf.length - end - 4 >= parseInt(len[1], 10)) judge();
+    });
+    s.on('error', (e) => fin({ ok: false, ...mapError(e) }));
+    s.on('close', () => { if (buf) judge(); else fin({ ok: false, ...mapError({ code: 'ECONNRESET', message: 'sambungan ditutup kamera' }) }); });
+  });
+}
+
 // ---------- penerjemah galat ke bahasa awam ----------
 function mapError(err) {
   const raw = String((err && (err.message || err.code)) || err || 'galat tidak dikenal').slice(0, 200);
@@ -320,7 +376,8 @@ function createOnvifManager({ dir, log, probeFn, timing }) {
   const pub = (c) => {
     const s = rtOf(c.id); const now = Date.now();
     return {
-      id: c.id, name: c.name, floor: c.floor || '', host: c.host, port: c.port, username: c.username, hasPassword: !!c.passwordEnc,
+      id: c.id, name: c.name, floor: c.floor || '', host: c.host, port: c.port, username: c.username || '', hasPassword: !!c.passwordEnc,
+      jenis: c.kind === 'rtsp' ? 'rtsp' : 'onvif', ...(c.kind === 'rtsp' ? { rtspUrl: withUser(c.rtspUrl, c.username), transport: c.transport || 'tcp' } : {}),
       status: s.busy && s.status === 'unknown' ? 'checking' : s.status,
       lastOkAt: s.lastOkAt || null, lastErrorAt: s.lastErrorAt || null, error: s.error, kind: s.kind,
       failStreak: s.failStreak, retryInSec: s.status === 'offline' ? Math.max(0, Math.ceil((s.nextAt - now) / 1000)) : null,
@@ -351,11 +408,12 @@ function createOnvifManager({ dir, log, probeFn, timing }) {
     }
   };
 
-  const secretOf = (c) => dec(c.passwordEnc);
+  const secretOf = (c) => (c.kind === 'rtsp' && !c.passwordEnc ? '' : dec(c.passwordEnc));
   const check = async (c) => {
     const s = rtOf(c.id); if (s.busy) return null;
     s.busy = true;
     const pw = secretOf(c);
+    if (c.kind === 'rtsp') { const r0 = pw === null ? { ok: false, kind: 'other', error: 'Password tersimpan tidak terbaca. Isi ulang alamat RTSP.', ms: 0 } : await rtspCheck({ url: c.rtspUrl, username: c.username, password: pw }); apply(c, r0); return r0; }
     const r = pw === null ? { ok: false, kind: 'other', error: 'Password tersimpan tidak terbaca (kunci onvif.key berubah?). Isi ulang password.', ms: 0 } : await doProbe({ host: c.host, port: c.port, username: c.username, password: pw });
     apply(c, r);
     return r;
@@ -374,7 +432,30 @@ function createOnvifManager({ dir, log, probeFn, timing }) {
   };
 
   const nameTaken = (name, exceptId) => cams.some((c) => c.id !== exceptId && c.name.toLowerCase() === name.toLowerCase());
-  const hostTaken = (host, port, exceptId) => cams.some((c) => c.id !== exceptId && c.host === host && c.port === port);
+  const hostTaken = (host, port, exceptId) => cams.some((c) => c.id !== exceptId && c.kind !== 'rtsp' && c.host === host && c.port === port);
+  const urlTaken = (url, exceptId) => cams.some((c) => c.id !== exceptId && c.kind === 'rtsp' && c.rtspUrl === url);
+
+  function upsertRtsp(inp, id, cur) {
+    // Saat mengubah (mis. pindah lantai) tanpa alamat baru, alamat & login lama dipakai lagi.
+    const src = cur && !inp.rtspUrl ? Object.assign({}, inp, { rtspUrl: cur.rtspUrl, transport: inp.transport || cur.transport }) : inp;
+    const { v, errs } = cleanRtsp(src);
+    if (v && !v.name) errs.push('Nama kamera belum diisi.');
+    if (v && v.name && nameTaken(v.name, id)) errs.push('Nama kamera itu sudah dipakai.');
+    if (v && !errs.length && urlTaken(v.rtspUrl, id)) errs.push('Alamat RTSP itu sudah terdaftar untuk kamera lain.');
+    if (!errs.length && !cur && cams.length >= 64) errs.push('Batas 64 kamera tercapai.');
+    if (errs.length) return { ok: false, error: errs.join(' ') };
+    const rec = cur || { id: crypto.randomBytes(4).toString('hex'), kind: 'rtsp' };
+    const keepLogin = cur && !inp.rtspUrl;
+    const sameUser = cur && v.username && v.username === (cur.username || '') && !v.password; // alamat tampil tanpa password: login lama dipertahankan
+    Object.assign(rec, { name: v.name, floor: v.floor, host: v.host, port: v.port, rtspUrl: v.rtspUrl, transport: v.transport });
+    if (!keepLogin && !sameUser) { rec.username = v.username; if (v.password) rec.passwordEnc = enc(v.password); else delete rec.passwordEnc; }
+    if (!cur) cams.push(rec);
+    try { save(); } catch (e) { return { ok: false, error: 'Gagal menyimpan: ' + e.message }; }
+    const s = rtOf(rec.id); s.nextAt = 0; s.failStreak = 0; s.status = s.status === 'online' ? 'online' : 'unknown';
+    log('INFO', `RTSP: kamera "${rec.name}" (${rec.rtspUrl}, ${rec.transport.toUpperCase()}) ${cur ? 'diubah' : 'ditambahkan'}`);
+    tick();
+    return { ok: true, camera: pub(rec) };
+  }
 
   return {
     libOk: () => !!Cam, libMessage: () => (Cam ? '' : LIB_MSG),
@@ -385,6 +466,9 @@ function createOnvifManager({ dir, log, probeFn, timing }) {
       const id = inp && inp.id ? String(inp.id) : null;
       const cur = id ? cams.find((c) => c.id === id) : null;
       if (id && !cur) return { ok: false, error: 'Kamera tidak ditemukan.' };
+      const wantRtsp = cur ? cur.kind === 'rtsp' : (inp && inp.kind === 'rtsp');
+      if (cur && inp && inp.kind && (inp.kind === 'rtsp') !== (cur.kind === 'rtsp')) return { ok: false, error: 'Jenis kamera (ONVIF/RTSP) tidak bisa diganti. Hapus kamera ini lalu tambah baru.' };
+      if (wantRtsp) return upsertRtsp(inp || {}, id, cur);
       const { v, errs } = cleanInput(inp, { needPassword: !cur });
       if (!v.name) errs.push('Nama kamera belum diisi.');
       if (v.name && nameTaken(v.name, id)) errs.push('Nama kamera itu sudah dipakai.');
@@ -420,6 +504,13 @@ function createOnvifManager({ dir, log, probeFn, timing }) {
         const r = await check(c);
         return r === null ? { ok: false, error: 'Tes untuk kamera ini sedang berjalan. Tunggu sebentar.' } : r;
       }
+      if (inp && inp.kind === 'rtsp') {
+        const { v, errs } = cleanRtsp(inp);
+        if (errs.length) return { ok: false, error: errs.join(' ') };
+        let pw = v.password;
+        if (!pw && v.username && inp.id) { const c = cams.find((x) => x.id === String(inp.id)); if (c && c.kind === 'rtsp' && (c.username || '') === v.username) pw = secretOf(c) || ''; }
+        return rtspCheck({ url: v.rtspUrl, username: v.username, password: pw });
+      }
       let src = inp;
       if (inp && inp.id && !inp.password) {
         const c = cams.find((x) => x.id === String(inp.id));
@@ -431,9 +522,14 @@ function createOnvifManager({ dir, log, probeFn, timing }) {
       return doProbe({ host: v.host, port: v.port, username: v.username, password: v.password });
     },
     // Untuk live view/rekaman: kredensial + profil terakhir yang dibaca dari kamera. Tidak pernah lewat API ke browser.
-    liveInfo: (id) => { const c = cams.find((x) => x.id === String(id)); if (!c) return null; return { username: c.username, password: secretOf(c), profiles: rtOf(c.id).profiles || [], status: rtOf(c.id).status }; },
-    secret: (id) => { const c = cams.find((x) => x.id === String(id)); return c ? { host: c.host, port: c.port, username: c.username, password: secretOf(c) } : null; }, // untuk tahap berikutnya (live view/rekaman); tidak pernah lewat API
+    // Kamera RTSP langsung: satu "profil" dari alamat yang diisi (dipakai untuk besar & kecil), plus pilihan UDP/TCP sendiri.
+    liveInfo: (id) => {
+      const c = cams.find((x) => x.id === String(id)); if (!c) return null;
+      if (c.kind === 'rtsp') { const p = (rtOf(c.id).profiles || [])[0]; return { username: c.username || '', password: secretOf(c), transport: c.transport || 'tcp', profiles: [{ token: 'rtsp', name: 'RTSP', codec: (p && p.codec) || null, width: null, height: null, fps: null, bitrateKbps: null, rtsp: c.rtspUrl }], status: rtOf(c.id).status }; }
+      return { username: c.username, password: secretOf(c), profiles: rtOf(c.id).profiles || [], status: rtOf(c.id).status };
+    },
+    secret: (id) => { const c = cams.find((x) => x.id === String(id) && x.kind !== 'rtsp'); return c ? { host: c.host, port: c.port, username: c.username, password: secretOf(c) } : null; }, // untuk tahap berikutnya (live view/rekaman); tidak pernah lewat API
   };
 }
 
-module.exports = { createOnvifManager, probe, isPrivateIPv4, mapError, noCreds, scanPorts, sweep, discover, parseDiscovered, classifyPort };
+module.exports = { createOnvifManager, probe, isPrivateIPv4, mapError, noCreds, scanPorts, sweep, discover, parseDiscovered, classifyPort, rtspCheck, cleanRtsp };

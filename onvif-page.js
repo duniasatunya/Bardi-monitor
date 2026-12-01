@@ -127,7 +127,9 @@ function kameraApp() {
     var l3 = c.status === 'online' ? 'Terakhir tersambung <span data-ago="' + (c.lastOkAt || 0) + '"></span>' : esc(c.error || ('coba lagi ' + (c.retryInSec == null ? '' : c.retryInSec + ' dtk')));
     return '<article class="card kc" data-id="' + esc(c.id) + '"><button class="grip" type="button" data-grip="' + esc(c.id) + '" aria-label="Seret untuk pindah lantai" title="Seret ke lantai lain">' + icon('layers') + '</button>'
       + '<div class="kh"><b title="' + esc(c.name) + '">' + esc(c.name) + '</b></div><div>' + stPill(c) + '</div>'
-      + '<div class="km">' + esc(c.host) + ':' + c.port + (dev ? ' · ' + esc(dev) : '') + '</div><div class="km">' + esc(profTxt(p)) + rt + '</div><div class="km">' + l3 + '</div>'
+      + (c.jenis === 'rtsp' ? '<div class="km" title="' + esc(c.rtspUrl || '') + '">RTSP ' + esc((c.transport || 'tcp').toUpperCase()) + ' · ' + esc(c.rtspUrl || c.host) + '</div><div class="km">' + esc(p && p.codec ? p.codec : 'Tanpa ONVIF') + rt + '</div>'
+        : '<div class="km">' + esc(c.host) + ':' + c.port + (dev ? ' · ' + esc(dev) : '') + '</div><div class="km">' + esc(profTxt(p)) + rt + '</div>')
+      + '<div class="km">' + l3 + '</div>'
       + '<div class="ka">' + (c.status === 'online' ? act('live', c.id, 'eye', 'Lihat', 'pri') : '') + act('test', c.id, 'wifi', 'Tes') + act('edit', c.id, 'edit', 'Ubah') + act('del', c.id, 'trash', 'Hapus', 'dng') + '</div></article>';
   }
   function tickAgo() { var es = document.querySelectorAll('[data-ago]'); for (var i = 0; i < es.length; i++) es[i].textContent = ago(Number(es[i].getAttribute('data-ago'))); }
@@ -161,6 +163,13 @@ function kameraApp() {
   }
   function stepLi(state, label) { return '<li><span class="st ' + state + '">' + icon(state === 'ok' ? 'check' : state === 'no' ? 'x' : 'clock') + '</span>' + label + '</li>'; }
   function resHtml(r) {
+    if (r.rtspMode) {
+      if (!r.ok) return '<div class="wz"><p style="margin:0">' + DS.pill('bad', 'Gagal') + '</p><p style="margin:0"><b>' + esc(r.error || 'Kamera belum bisa dibuka.') + '</b></p>' + (r.detail ? '<p class="tech">Detail teknis: ' + esc(r.detail) + '</p>' : '') + '</div>';
+      var pp = (r.profiles || [])[0] || {};
+      return '<div class="wz"><p style="margin:0">' + DS.pill('ok', 'Stream ditemukan') + ' <span class="cap">(' + (r.ms || 0) + ' ms)</span></p><ul class="chk">' + stepLi('ok', 'Kamera terjangkau') + stepLi('ok', 'Alamat stream diterima kamera') + '</ul>'
+        + (pp.codec ? '<p class="cap" style="margin:0">Kodek: ' + esc(pp.codec) + '</p>' : '') + (/265|hevc/i.test(pp.codec || '') ? '<div class="libw">Kamera ini mengirim H.265. Live view perlu pengolahan tambahan di PC.</div>' : '')
+        + '<p class="fhelp" style="margin:0">Tes ini hanya memastikan alamatnya benar. Untuk melihat gambarnya, pakai tombol Lihat kamera dulu di langkah berikutnya.</p></div>';
+    }
     if (!r.ok) { var w = whyFail((r.error || '') + ' ' + (r.detail || '')), s0 = w.step === 0 ? 'no' : 'ok', s1 = w.step === 1 ? 'no' : (w.step === 0 ? '' : (w.step === 2 ? '' : 'ok'));
       return '<div class="wz"><p style="margin:0">' + DS.pill('bad', 'Gagal tersambung') + '</p><ul class="chk">' + stepLi(s0, 'Alamat kamera terjangkau') + stepLi(s1, 'Login ke kamera') + stepLi('', 'Membaca profil video') + '</ul>'
         + '<p style="margin:0"><b>' + esc(w.text) + '</b></p><p class="tech">Pesan dari kamera: ' + esc(r.error || '-') + (r.detail ? '<br>Detail teknis: ' + esc(r.detail) : '') + '</p></div>'; }
@@ -173,7 +182,7 @@ function kameraApp() {
     return h;
   }
   // ---- wizard 4 langkah ----
-  var W = { step: 0, mode: 'sweep', edit: null, host: '', port: '80', user: '', pass: '', name: '', floor: '', res: null, found: '' };
+  var W = { step: 0, mode: 'sweep', kind: 'onvif', url: '', tr: 'tcp', edit: null, host: '', port: '80', user: '', pass: '', name: '', floor: '', res: null, found: '' };
   var TYPES = { onvif: 'ONVIF (cocok!)', web: 'Halaman web (bukan ONVIF)', rtsp: 'RTSP (stream video)', lain: 'Terbuka, jenis tidak dikenal' };
   function floorsList() { var s = {}; CAMS.forEach(function (c) { if (c.floor) s[c.floor] = 1; }); return Object.keys(s); }
   function devRow(ip, port, sub, label) { return '<div class="dev"><div class="dn"><b>' + esc(ip) + '</b><span>' + esc(sub) + '</span></div><button class="btn pri" type="button" data-use-ip="' + esc(ip) + '" data-use-port="' + esc(port) + '">' + label + '</button></div>'; }
@@ -182,8 +191,9 @@ function kameraApp() {
     $('camT').textContent = W.edit ? 'Ubah kamera' : 'Tambah kamera'; $('wBackTop').hidden = W.step === 0 || (W.edit && W.step === 1);
     var h = '';
     if (W.step === 0) {
-      h = '<h3>Cari kamera</h3><div class="seg" id="wseg" role="group" aria-label="Cara mencari"><button type="button" data-v="sweep">Pindai jaringan</button><button type="button" data-v="disc">Cari otomatis</button><button type="button" data-v="manual">Isi IP manual</button></div><div id="wfind"></div>'
-        + '<div class="wnav"><button class="btn pri" type="button" id="wNext"' + (W.host ? '' : ' disabled') + '>Lanjut</button></div>';
+      var lock = W.edit && W.kind === 'rtsp';
+      h = (lock ? '<h3>Alamat RTSP</h3>' : '<h3>Cari kamera</h3><div class="seg" id="wseg" role="group" aria-label="Cara mencari"><button type="button" data-v="sweep">Pindai</button><button type="button" data-v="disc">Otomatis</button><button type="button" data-v="manual">IP manual</button><button type="button" data-v="rtsp">RTSP</button></div>') + '<div id="wfind"></div>'
+        + '<div class="wnav">' + (lock ? '<button class="btn" type="button" id="wBack">Batal ubah</button>' : '') + '<button class="btn pri" type="button" id="wNext"' + ((W.mode === 'rtsp' ? W.url : W.host) ? '' : ' disabled') + '>Lanjut</button></div>';
     } else if (W.step === 1) {
       h = '<h3>Akun kamera</h3><p class="fhelp">Kamera: <b>' + esc(W.host || '-') + '</b>. Isi akun ONVIF yang dibuat di pengaturan kamera.</p>'
         + '<div class="fld"><label for="wh">IP kamera</label><input class="inp" id="wh" inputmode="decimal" placeholder="192.168.18.51" value="' + esc(W.host) + '"></div>'
@@ -192,7 +202,7 @@ function kameraApp() {
         + '<div class="fld"><label for="wpw">Password ONVIF</label><div class="inw"><input class="inp" id="wpw" type="password" autocomplete="new-password" placeholder="' + (W.edit ? 'kosongkan jika tidak diganti' : '') + '" value="' + esc(W.pass) + '"><button class="ib" type="button" id="weye" aria-label="Tampilkan password">' + icon('eye') + '</button></div></div>'
         + '<div class="wnav"><button class="btn" type="button" id="wBack">' + (W.edit ? 'Batal ubah' : 'Kembali') + '</button><button class="btn pri" type="button" id="wNext">Lanjut</button></div>';
     } else if (W.step === 2) {
-      h = '<h3>Tes koneksi</h3><p class="fhelp">Mencoba tersambung ke ' + esc(W.host) + ':' + esc(W.port) + ' dengan akun tadi.</p><div id="wres">' + (W.res ? resHtml(W.res) : '') + '</div>'
+      h = '<h3>Tes koneksi</h3><p class="fhelp">' + (W.kind === 'rtsp' ? 'Memeriksa alamat ' + esc(W.url) + ' (' + W.tr.toUpperCase() + ').' : 'Mencoba tersambung ke ' + esc(W.host) + ':' + esc(W.port) + ' dengan akun tadi.') + '</p><div id="wres">' + (W.res ? resHtml(W.res) : '') + '</div>'
         + '<button class="btn" type="button" id="wTest">' + icon('wifi', 's') + (W.res ? 'Tes lagi' : 'Tes koneksi') + '</button>'
         + '<div class="wnav"><button class="btn" type="button" id="wBack">Kembali</button><button class="btn pri" type="button" id="wNext">Lanjut</button></div>';
     } else {
@@ -201,12 +211,16 @@ function kameraApp() {
         + '<button class="btn full" type="button" id="wPrev">' + icon('eye', 's') + 'Lihat kamera dulu (gambar kecil)</button><p class="fhelp">Supaya yakin ini kamera di ruangan yang benar sebelum diberi nama. Kamera disimpan dulu, namanya bisa diubah di sini.</p><p class="fmsg" id="wmsg" role="status"></p><div class="wnav"><button class="btn" type="button" id="wBack">Kembali</button><button class="btn pri" type="button" id="wSave">' + icon('check', 's') + 'Simpan</button></div>';
     }
     $('wz').innerHTML = h;
-    if (W.step === 0) { var sg = DS.seg($('wseg'), W.mode, function (v) { W.mode = v; findDraw(); }); findDraw(); }
+    if (W.step === 0) { if ($('wseg')) DS.seg($('wseg'), W.mode, function (v) { readStep(); W.mode = v; W.kind = v === 'rtsp' ? 'rtsp' : 'onvif'; findDraw(); syncNext(); }); findDraw(); }
   }
   function findDraw() {
     var h = '';
     if (W.mode === 'sweep') h = '<div class="radar" id="radar">' + icon('radar') + '</div><p class="fhelp" style="text-align:center">Mengetuk semua alamat di jaringan satu per satu (sekitar 10-30 detik). Biasanya lebih lengkap daripada Cari otomatis.</p><button class="btn pri full" type="button" id="wGo">Mulai pindai</button>';
     else if (W.mode === 'disc') h = '<div class="radar" id="radar">' + icon('radar') + '</div><p class="fhelp" style="text-align:center">Menunggu kamera ONVIF menjawab di jaringan (5 detik).</p><button class="btn pri full" type="button" id="wGo">Cari kamera</button>';
+    else if (W.mode === 'rtsp') { h = '<div class="fld"><label for="wurl">Alamat RTSP</label><input class="inp" id="wurl" autocomplete="off" spellcheck="false" placeholder="rtsp://192.168.18.29/stream/1" value="' + esc(W.url) + '"></div>'
+        + '<div class="fld"><label>Cara kirim video</label><div class="seg" id="wtr" role="group" aria-label="Cara kirim video"><button type="button" data-v="tcp">TCP</button><button type="button" data-v="udp">UDP</button></div></div>'
+        + '<p class="fhelp">Untuk kamera yang ONVIF-nya tidak jalan. Cukup alamat RTSP; kalau kamera butuh login, tulis di alamatnya: rtsp://user:password@IP/path. TCP lebih tahan di Wi-Fi; coba UDP kalau TCP tidak muncul gambar.</p>';
+      $('wfind').innerHTML = h; DS.seg($('wtr'), W.tr, function (v) { W.tr = v; }); return; }
     else h = '<div class="fld"><label for="wm">IP kamera</label><input class="inp" id="wm" inputmode="decimal" placeholder="192.168.18.51" value="' + esc(W.host) + '"></div><p class="fhelp">Tidak tahu port ONVIF-nya? Cek port IP ini untuk melihat port yang terbuka.</p><button class="btn full" type="button" id="wGo">Cek port IP ini</button>';
     h += '<div id="wout" style="display:flex;flex-direction:column;gap:10px;margin-top:12px">' + (W.found || '') + '</div>';
     $('wfind').innerHTML = h;
@@ -242,26 +256,29 @@ function kameraApp() {
   }
   function readStep() {
     if (W.step === 0 && W.mode === 'manual' && $('wm')) { W.host = $('wm').value.trim(); }
+    if (W.step === 0 && W.mode === 'rtsp' && $('wurl')) { W.url = $('wurl').value.trim(); }
     if (W.step === 1) { W.host = $('wh').value.trim(); W.port = $('wp').value.trim(); W.user = $('wu').value; W.pass = $('wpw').value; }
     if (W.step === 3) { W.name = $('wn').value; W.floor = $('wf').value; }
   }
-  function vals() { return { id: W.edit || undefined, name: W.name, floor: W.floor, host: W.host, port: W.port, username: W.user, password: W.pass }; }
+  function syncNext() { var nx = $('wNext'); if (nx && W.step === 0) nx.disabled = !(W.mode === 'rtsp' ? W.url : W.host); }
+  function vals() { if (W.kind === 'rtsp') return { id: W.edit || undefined, kind: 'rtsp', name: W.name, floor: W.floor, rtspUrl: W.url, transport: W.tr }; return { id: W.edit || undefined, name: W.name, floor: W.floor, host: W.host, port: W.port, username: W.user, password: W.pass }; }
   $('wz').addEventListener('click', async function (e) {
     var t = e.target.closest ? e.target.closest('button') : null; if (!t) return;
     if (t.hasAttribute('data-use-ip')) { useDev(t.getAttribute('data-use-ip'), t.getAttribute('data-use-port')); return; }
     if (t.id === 'wGo') { wizGo(); return; }
     if (t.id === 'weye') { var i = $('wpw'); i.type = i.type === 'password' ? 'text' : 'password'; t.innerHTML = icon(i.type === 'password' ? 'eye' : 'eyeoff'); t.setAttribute('aria-label', i.type === 'password' ? 'Tampilkan password' : 'Sembunyikan password'); return; }
+    if (t.id === 'wNext' && W.step === 0 && W.mode === 'rtsp') { readStep(); if (!/^rtsp:\/\//i.test(W.url)) { DS.toast('Alamat harus diawali rtsp://', { bad: true }); return; } W.kind = 'rtsp'; W.res = null; W.step = 2; wizDraw(); return; }
     if (t.id === 'wNext') { readStep(); if (W.step === 1 && !W.host) { DS.toast('Isi IP kamera dulu.', { bad: true }); return; } W.step++; if (W.step === 3 && !W.name && W.edit) { var cc = camOf(W.edit); W.name = cc ? cc.name : W.name; } wizDraw(); return; }
-    if (t.id === 'wBack') { readStep(); if (W.edit && W.step === 1) { DS.closeSheet('shCam'); return; } W.step = Math.max(0, W.step - 1); wizDraw(); return; }
-    if (t.id === 'wTest') { readStep(); t.className = 'btn busy'; try { W.res = await api('/api/onvif/test', vals()); } catch (er) { W.res = { ok: false, error: 'Koneksi ke PC pemantauan terputus.' }; } wizDraw(); P.now(); return; }
+    if (t.id === 'wBack') { readStep(); if (W.edit && (W.kind === 'rtsp' ? W.step === 0 : W.step === 1)) { DS.closeSheet('shCam'); return; } W.step = (W.kind === 'rtsp' && W.step === 2) ? 0 : Math.max(0, W.step - 1); wizDraw(); return; }
+    if (t.id === 'wTest') { readStep(); t.className = 'btn busy'; try { W.res = await api('/api/onvif/test', vals()); } catch (er) { W.res = { ok: false, error: 'Koneksi ke PC pemantauan terputus.' }; } if (W.kind === 'rtsp') W.res.rtspMode = true; wizDraw(); P.now(); return; }
     if (t.id === 'wPrev') { readStep(); var nm = W.name.trim() || ('Kamera ' + W.host); t.className = 'btn full busy'; $('wmsg').className = 'fmsg'; $('wmsg').textContent = 'Menyimpan dan menyambungkan kamera...';
       try {
-        var sv = await api('/api/onvif/save', { id: W.edit || undefined, name: nm, floor: W.floor, host: W.host, port: W.port, username: W.user, password: W.pass });
+        var sv = await api('/api/onvif/save', Object.assign(vals(), { name: nm }));
         if (!sv.ok) { t.className = 'btn full'; $('wmsg').className = 'fmsg bad'; $('wmsg').textContent = sv.error || 'Gagal menyimpan'; return; }
         W.edit = sv.camera.id; var okc = false;
         for (var k = 0; k < 12 && !okc; k++) { var d = await api('/api/onvif/cameras'); var cc = (d.cameras || []).filter(function (x) { return x.id === W.edit; })[0]; if (cc && cc.status === 'online') okc = true; else if (cc && cc.status === 'auth') break; else await new Promise(function (r) { setTimeout(r, 1000); }); }
         t.className = 'btn full';
-        if (!okc) { $('wmsg').className = 'fmsg bad'; $('wmsg').textContent = 'Kamera belum tersambung. Kembali ke langkah Tes untuk memeriksa IP, port, dan akun.'; P.now(); return; }
+        if (!okc) { $('wmsg').className = 'fmsg bad'; $('wmsg').textContent = (W.kind === 'rtsp' ? 'Kamera belum tersambung. Kembali ke langkah Tes untuk memeriksa alamat RTSP.' : 'Kamera belum tersambung. Kembali ke langkah Tes untuk memeriksa IP, port, dan akun.'); P.now(); return; }
         $('wmsg').textContent = ''; $('vq').value = 'sub'; P.now(); lvOpen(W.edit, nm);
       } catch (er) { t.className = 'btn full'; $('wmsg').className = 'fmsg bad'; $('wmsg').textContent = 'Gagal (koneksi terputus?).'; }
       return; }
@@ -270,10 +287,11 @@ function kameraApp() {
       try { var r = await api('/api/onvif/save', vals()); if (r.ok) { DS.closeSheet('shCam'); DS.toast('Tersimpan. Kamera dicoba tersambung otomatis.'); P.now(); } else { t.className = 'btn pri'; $('wmsg').className = 'fmsg bad'; $('wmsg').textContent = r.error || 'Gagal menyimpan'; } }
       catch (er) { t.className = 'btn pri'; $('wmsg').className = 'fmsg bad'; $('wmsg').textContent = 'Gagal menyimpan (koneksi terputus?).'; } }
   });
-  $('wz').addEventListener('input', function (e) { if (e.target.id === 'wm') { W.host = e.target.value.trim(); var nx = $('wNext'); if (nx) nx.disabled = !W.host; } });
-  $('wBackTop').onclick = function () { readStep(); W.step = Math.max(0, W.step - 1); wizDraw(); };
+  $('wz').addEventListener('input', function (e) { if (e.target.id === 'wm') { W.host = e.target.value.trim(); syncNext(); } if (e.target.id === 'wurl') { W.url = e.target.value.trim(); syncNext(); } });
+  $('wBackTop').onclick = function () { readStep(); W.step = (W.kind === 'rtsp' && W.step === 2) ? 0 : Math.max(0, W.step - 1); wizDraw(); };
   function openWiz(c) {
-    W = { step: c ? 1 : 0, mode: 'sweep', edit: c ? c.id : null, host: c ? c.host : '', port: c ? String(c.port) : '80', user: c ? c.username : '', pass: '', name: c ? c.name : '', floor: c ? (c.floor || '') : '', res: null, found: '' };
+    var isR = !!(c && c.jenis === 'rtsp');
+    W = { step: c && !isR ? 1 : 0, mode: isR ? 'rtsp' : 'sweep', kind: isR ? 'rtsp' : 'onvif', url: isR ? (c.rtspUrl || '') : '', tr: isR ? (c.transport || 'tcp') : 'tcp', edit: c ? c.id : null, host: c ? c.host : '', port: c ? String(c.port) : '80', user: c ? c.username : '', pass: '', name: c ? c.name : '', floor: c ? (c.floor || '') : '', res: null, found: '' };
     wizDraw(); DS.openSheet('shCam');
   }
   $('addb').onclick = function () { openWiz(null); };
@@ -285,7 +303,7 @@ function kameraApp() {
     if (a === 'edit') { openWiz(c); return; }
     if (a === 'del') { delId = id; $('delP').textContent = 'Hapus kamera "' + c.name + '" dari daftar?'; DS.openSheet('shDel'); return; }
     if (a === 'test') { t.disabled = true; var r2; try { r2 = await api('/api/onvif/test', { id: id }); } catch (er) { r2 = { ok: false, error: 'Koneksi ke PC pemantauan terputus.' }; } t.disabled = false;
-      $('testT').textContent = 'Hasil tes: ' + c.name; $('testBody').innerHTML = resHtml(r2); DS.openSheet('shTest'); P.now(); }
+      if (c.jenis === 'rtsp') r2.rtspMode = true; $('testT').textContent = 'Hasil tes: ' + c.name; $('testBody').innerHTML = resHtml(r2); DS.openSheet('shTest'); P.now(); }
   });
   $('delGo').onclick = async function () { var b = this; b.className = 'btn bad busy'; try { var r = await api('/api/onvif/delete', { id: delId }); b.className = 'btn bad'; DS.closeSheet('shDel'); if (r.ok) DS.toast('Kamera dihapus.'); else DS.toast(r.error || 'Gagal menghapus', { bad: true }); P.now(); } catch (e) { b.className = 'btn bad'; DS.toast('Gagal menghapus (koneksi terputus?).', { bad: true }); } };
   // ---- seret kartu ke lantai lain (memakai /api/onvif/save yang sudah ada; password dikosongkan = tidak berubah) ----
@@ -310,7 +328,7 @@ function kameraApp() {
     if (d.ghost) { document.body.removeChild(d.ghost); d.card.className = d.card.className.replace(' dragging', ''); }
     if (!d.on || !d.target || e.type === 'pointercancel') return;
     var nf = d.target.getAttribute('data-floor'); if (nf === (d.c.floor || '').trim()) return;
-    api('/api/onvif/save', { id: d.id, name: d.c.name, floor: nf, host: d.c.host, port: String(d.c.port), username: d.c.username, password: '' }).then(function (r) {
+    api('/api/onvif/save', d.c.jenis === 'rtsp' ? { id: d.id, kind: 'rtsp', name: d.c.name, floor: nf } : { id: d.id, name: d.c.name, floor: nf, host: d.c.host, port: String(d.c.port), username: d.c.username, password: '' }).then(function (r) {
       if (r.ok) { DS.toast(d.c.name + ' dipindah ke ' + (nf || 'tanpa lantai')); P.now(); } else DS.toast(r.error || 'Gagal memindah', { bad: true });
     }).catch(function () { DS.toast('Gagal memindah (koneksi terputus?).', { bad: true }); });
   }

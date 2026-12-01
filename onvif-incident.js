@@ -131,7 +131,7 @@ function createIncidentRecorder({ log, rootDir, ffmpegPath, listCams, getCamera,
     R.run += 1;
     const n = R.run;
     const isRtsp = /^rtsp/i.test(url); // sumber selain RTSP (berkas) hanya dipakai untuk uji
-    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', ...(isRtsp ? ['-rtsp_transport', rtspTransport, '-fflags', '+genpts+discardcorrupt', '-use_wallclock_as_timestamps', '1'] : ['-re']),
+    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', ...(isRtsp ? ['-rtsp_transport', (info.transport || rtspTransport), '-fflags', '+genpts+discardcorrupt', '-use_wallclock_as_timestamps', '1'] : ['-re']),
       '-i', url, '-map', '0:v:0', '-c', 'copy', '-an', '-f', 'segment', '-segment_time', String(T.segSec), '-segment_format', 'mpegts', '-reset_timestamps', '1',
       '-segment_list', path.join(R.dir, `r${n}.csv`), '-segment_list_type', 'csv', path.join(R.dir, `r${n}_%05d.ts`)];
     let p, err = '';

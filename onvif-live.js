@@ -55,7 +55,7 @@ function createOnvifLive({ log, rootDir, ffmpegPath, getCamera, maxSessions = 4,
       if (c && Date.now() - c.t < 600000) return resolve();
       let done = false, err = '';
       const fin = (tc) => { if (done) return; done = true; clearTimeout(timer); try { p.kill(); } catch (_) {} if (tc !== null) codecCache.set(ckey(id, prof), { tc, t: Date.now() }); resolve(); };
-      const p = spawn(findFfmpeg(), ['-hide_banner', '-nostdin', '-rtsp_transport', rtspTransport, '-i', rtspUrl(cam, prof)], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      const p = spawn(findFfmpeg(), ['-hide_banner', '-nostdin', '-rtsp_transport', (cam.transport || rtspTransport), '-i', rtspUrl(cam, prof)], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
       const timer = setTimeout(() => fin(null), 12000);
       p.on('error', () => fin(null));
       p.stderr.on('data', (d) => { err = (err + d).slice(-4000); const m = /Stream #\d+:\d+[^\n]*?: Video: (\w+)/.exec(err); if (m) { const k = m[1].toLowerCase(); fin(k === 'hevc' || k === 'h265'); } });
@@ -83,7 +83,7 @@ function createOnvifLive({ log, rootDir, ffmpegPath, getCamera, maxSessions = 4,
     if (!cam || !prof || cam.password === null) { s.lastErr = !cam ? 'Kamera tidak ditemukan' : (cam.password === null ? 'Password tersimpan tidak terbaca' : (!(cam.profiles || []).length ? 'Kamera belum tersambung ONVIF (lihat statusnya di daftar)' : 'Kamera tidak punya profil video yang bisa dipakai (H.264 atau H.265)')); return false; }
     s.profName = prof.name; s.profInfo = `${prof.width || '?'}x${prof.height || '?'}`;
     const args = ['-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-rtsp_transport', rtspTransport, '-fflags', '+genpts+discardcorrupt', '-use_wallclock_as_timestamps', '1',
+      '-rtsp_transport', (cam.transport || rtspTransport), '-fflags', '+genpts+discardcorrupt', '-use_wallclock_as_timestamps', '1',
       '-i', rtspUrl(cam, prof), '-map', '0:v:0', ...videoArgs(needTc(s.id, prof), s.quality), '-map', '0:a:0?', '-c:a', 'aac', '-b:a', '48k', '-ac', '1', '-ar', '16000',
       '-f', 'hls', '-hls_time', '2', '-hls_list_size', '6', '-hls_flags', 'delete_segments+independent_segments+omit_endlist',
       '-hls_segment_filename', path.join(s.dir, 'seg%05d.ts'), path.join(s.dir, 'live.m3u8')];
@@ -176,7 +176,7 @@ function createOnvifLive({ log, rootDir, ffmpegPath, getCamera, maxSessions = 4,
     const secrets = [cam.password, cam.username];
     // fMP4 dipecah per 100 ms supaya tidak menunggu satu GOP penuh. Frame non-keyframe di awal otomatis dibuang ffmpeg (stream copy).
     const args = ['-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-rtsp_transport', rtspTransport, '-fflags', 'nobuffer+genpts+discardcorrupt', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '500000', '-use_wallclock_as_timestamps', '1',
+      '-rtsp_transport', (cam.transport || rtspTransport), '-fflags', 'nobuffer+genpts+discardcorrupt', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '500000', '-use_wallclock_as_timestamps', '1',
       '-i', rtspUrl(cam, prof), '-map', '0:v:0', ...videoArgs(needTc(id, prof), quality === 'main' ? 'main' : 'sub'), ...(audio ? ['-map', '0:a:0?', '-c:a', 'aac', '-b:a', '48k', '-ac', '1', '-ar', '16000'] : ['-an']),
       '-f', 'mp4', '-movflags', 'empty_moov+default_base_moof', '-frag_duration', '100000', '-flush_packets', '1', 'pipe:1'];
     const p = spawn(findFfmpeg(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -229,7 +229,7 @@ function createOnvifLive({ log, rootDir, ffmpegPath, getCamera, maxSessions = 4,
     const secrets = [cam.password, cam.username];
     const R = { key, id, quality, subs: new Set(), idleTimer: null, lastData: Date.now(), proc: null, err: '', gotData: false, prof, startedAt: Date.now() };
     const args = ['-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-rtsp_transport', rtspTransport, '-fflags', 'nobuffer+genpts+discardcorrupt', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '500000', '-use_wallclock_as_timestamps', '1',
+      '-rtsp_transport', (cam.transport || rtspTransport), '-fflags', 'nobuffer+genpts+discardcorrupt', '-flags', 'low_delay', '-analyzeduration', '1000000', '-probesize', '500000', '-use_wallclock_as_timestamps', '1',
       '-i', rtspUrl(cam, prof), '-map', '0:v:0', '-c:v', 'copy', ...(audio ? ['-map', '0:a:0?', '-c:a', 'aac', '-b:a', '32k', '-ac', '1', '-ar', '16000'] : ['-an']),
       '-f', 'mpegts', '-mpegts_flags', '+resend_headers', '-flush_packets', '1', 'pipe:1'];
     const p = spawn(findFfmpeg(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -290,7 +290,7 @@ function createOnvifLive({ log, rootDir, ffmpegPath, getCamera, maxSessions = 4,
       const prof = cam && pickProfile(cam, quality === 'main' ? 'main' : 'sub');
       if (!cam || !prof || cam.password === null) return resolve({ ok: false, error: !cam ? 'Kamera tidak ditemukan' : 'Kamera belum siap (cek status di daftar)' });
       const secrets = [cam.password, cam.username];
-      const p = spawn(findFfmpeg(), ['-hide_banner', '-nostdin', '-rtsp_transport', rtspTransport, '-i', rtspUrl(cam, prof), '-t', '4', '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      const p = spawn(findFfmpeg(), ['-hide_banner', '-nostdin', '-rtsp_transport', (cam.transport || rtspTransport), '-i', rtspUrl(cam, prof), '-t', '4', '-f', 'null', '-'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
       let err = '';
       p.stderr.on('data', (d) => { err = (err + d).slice(-8000); });
       const timer = setTimeout(() => { try { p.kill(); } catch (_) {} }, 15000);

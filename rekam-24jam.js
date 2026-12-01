@@ -161,7 +161,7 @@ function createRecorder24({ log, rootDir, ffmpegPath, listCams, getCamera, setti
     try { await ensureDays(R); } catch (_) {}
     const isRtsp = /^rtsp/i.test(url); // sumber selain RTSP (berkas) hanya dipakai untuk uji
     const withAudio = !!S.suara && !R.noAudio; // suara ikut direkam; bila gagal cepat, otomatis kembali tanpa suara
-    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', ...(isRtsp ? ['-rtsp_transport', rtspTransport, '-fflags', '+genpts+discardcorrupt', '-use_wallclock_as_timestamps', '1'] : ['-re', '-stream_loop', '-1']),
+    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', ...(isRtsp ? ['-rtsp_transport', (info.transport || rtspTransport), '-fflags', '+genpts+discardcorrupt', '-use_wallclock_as_timestamps', '1'] : ['-re', '-stream_loop', '-1']),
       '-i', url, '-map', '0:v:0', ...(withAudio ? ['-map', '0:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '32k', '-ac', '1'] : ['-c', 'copy', '-an']), '-f', 'segment', '-segment_time', String(S.segmenDetik), '-segment_atclocktime', '1', '-reset_timestamps', '1', '-strftime', '1', '-strftime_mkdir', '1',
       path.join(R.camDir, '%Y-%m-%d', '%H-%M-%S.ts')];
     // Bagikan stream besar (mis. untuk vMix): keluaran kedua ke pipa, jadi kamera tetap ditarik SEKALI saja.
