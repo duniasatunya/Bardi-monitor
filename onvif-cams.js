@@ -132,77 +132,61 @@ function rtspProbe(host, port, ms) {
     s.on('error', () => f(false)); s.on('close', () => f(/^RTSP\/1\./.test(buf)));
   });
 }
-function httpProbe(host, port, ms) {
+// Satu permintaan HTTP kecil. Hasil: { status, body, headers } kalau ada balasan, 'timeout' kalau diam, 'error' kalau sambungan diputus/ditolak.
+function httpReq(host, port, method, p, headers, body, ms, trace) {
   return new Promise((resolve) => {
     let done = false; const fin = (v) => { if (done) return; done = true; resolve(v); };
+    const note = (t) => { if (trace) trace.push(method + ' ' + p + ' -> ' + t); };
     try {
-      const req = http.request({ host, port, method: 'POST', path: '/onvif/device_service', timeout: ms, headers: { 'Content-Type': 'application/soap+xml; charset=utf-8', 'Content-Length': Buffer.byteLength(SOAP_TIME) } }, (res) => {
+      const h = Object.assign({}, headers || {});   // sengaja tanpa User-Agent/Connection tambahan: sebagian kamera memutus sambungan kalau ada header yang tidak biasa
+      if (body) h['Content-Length'] = Buffer.byteLength(body);
+      const req = http.request({ host, port, method, path: p, timeout: ms, headers: h, agent: false }, (res) => {
         let b = ''; res.on('data', (d) => { if (b.length < 4096) b += d.toString('latin1'); });
-        res.on('end', () => fin(/onvif\.org|SystemDateAndTime|soap-envelope/i.test(b) ? 'onvif' : 'web'));
-        res.on('error', () => fin('web'));
+        res.on('end', () => { note(res.statusCode + ' ' + JSON.stringify({ ct: res.headers['content-type'], www: res.headers['www-authenticate'], server: res.headers.server }) + ' ' + JSON.stringify(b.slice(0, 300))); fin({ status: res.statusCode, body: b, headers: res.headers || {} }); });
+        res.on('error', (e) => { note('balasan terputus ' + (e && e.code)); fin({ status: res.statusCode, body: b, headers: res.headers || {} }); });
       });
-      req.on('timeout', () => { req.destroy(); fin(null); });
-      req.on('error', () => fin(null));
-      req.end(SOAP_TIME);
-    } catch (_) { fin(null); }
+      req.on('timeout', () => { note('timeout'); req.destroy(); fin('timeout'); });
+      req.on('error', (e) => { note('error ' + (e && (e.code || e.message))); fin('error'); });
+      req.end(body || undefined);
+    } catch (e) { note('error ' + (e && e.message)); fin('error'); }
   });
 }
-async function classifyPort(host, port, ms) {
+const ONVIF_BODY = /onvif\.org|SystemDateAndTime|soap-envelope|soap\+xml|<(s|soap|env|SOAP-ENV):Envelope/i;
+const isOnvifReply = (r) => !!r && typeof r === 'object' && (ONVIF_BODY.test(r.body || '') || /soap/i.test(String((r.headers && r.headers['content-type']) || '')));
+// Kamera berjenis "camapp" (Bardion) sering menutup sambungan atau membalas lain kalau permintaannya tidak persis,
+// jadi kalau cara pertama gagal kita coba cara-cara lain yang masih aman (hanya membaca waktu kamera / membaca alamat).
+async function httpProbe(host, port, ms, traceOut) {
+  const trace = traceOut || [];
+  const out = (v) => v;
+  // Cara 1 meniru persis permintaan pustaka ONVIF yang terbukti berhasil ke kamera camapp (Content-Type dengan action + header charset).
+  const first = await httpReq(host, port, 'POST', '/onvif/device_service',
+    { 'Content-Type': 'application/soap+xml;charset=utf-8;action="http://www.onvif.org/ver10/device/wsdl/GetSystemDateAndTime"', charset: 'utf-8' }, SOAP_TIME, ms, trace);
+  if (first === 'timeout') return out(null);            // diam total: tidak perlu coba cara lain
+  if (isOnvifReply(first)) return 'onvif';
+  // Cara 2: tanpa "action" (sebagian kamera tidak suka header itu).
+  const second = await httpReq(host, port, 'POST', '/onvif/device_service',
+    { 'Content-Type': 'application/soap+xml; charset=utf-8' }, SOAP_TIME, ms, trace);
+  if (isOnvifReply(second)) return 'onvif';
+  // Cara 3: baca alamat layanan ONVIF dengan GET. Balasan 400/401/405 di alamat ini (tapi bukan di halaman depan) khas perangkat ONVIF.
+  const third = await httpReq(host, port, 'GET', '/onvif/device_service', null, null, ms, trace);
+  if (isOnvifReply(third)) return 'onvif';
+  if (third && typeof third === 'object' && [400, 401, 405, 415].includes(third.status)) {
+    const root = await httpReq(host, port, 'GET', '/', null, null, ms, trace);
+    if (!(root && typeof root === 'object' && root.status === third.status)) return 'onvif';
+  }
+  // Cara 4 (hanya untuk melihat): halaman depan, supaya catatan menunjukkan jenis perangkat.
+  await httpReq(host, port, 'GET', '/', null, null, ms, trace);
+  const any = [first, second, third].some((r) => r && typeof r === 'object');
+  return out(any ? 'web' : null);
+}
+async function classifyPort(host, port, ms, traceOut) {
   if (await rtspProbe(host, port, ms)) return 'rtsp';
-  return (await httpProbe(host, port, ms)) || 'lain';
+  return (await httpProbe(host, port, ms, traceOut)) || 'lain';
 }
 async function scanPorts(host, ports = COMMON_PORTS, ms = 1500) {
   const open = (await Promise.all(ports.map(async (p) => ((await tcpOpen(host, p, ms)) ? p : 0)))).filter(Boolean);
-  const found = await Promise.all(open.map(async (p) => ({ port: p, type: await classifyPort(host, p, 2500) })));
+  const found = await Promise.all(open.map(async (p) => { const tr = []; const type = await classifyPort(host, p, 2500, tr); const o = { port: p, type }; if (type !== 'onvif' && type !== 'rtsp' && tr.length) o.detail = tr.join('\n'); return o; }));
   return { ok: true, host, scanned: ports.length, open: found.sort((a, b) => a.port - b.port) };
-}
-
-
-// 1c) Cari path RTSP: coba beberapa kandidat path umum (Tuya/Bardi/lainnya) dengan permintaan DESCRIBE,
-// lalu laporkan kode jawabannya. 200 = path benar, 401 = sandi/username salah, 404 = path salah.
-const RTSP_PATHS = ['/stream0', '/stream1', '/stream_0', '/stream_1', '/live/ch00_0', '/live/ch01_0', '/cam1/mpeg4', '/live', '/h264', '/11', '/12', '/ch0_0.h264', '/ch1_0.h264', '/Streaming/Channels/101', '/Streaming/Channels/102', '/h264Preview_01_main', '/h264Preview_01_sub', '/onvif1', '/'];
-const md5 = (t) => require('crypto').createHash('md5').update(t).digest('hex');
-function rtspDescribe(host, port, path, user, pass, ms) {
-  return new Promise((resolve) => {
-    const url = 'rtsp://' + host + ':' + port + path;
-    let cseq = 1, stage = 0, buf = '', done = false;
-    const s = net.connect({ host, port });
-    const fin = (v) => { if (done) return; done = true; try { s.destroy(); } catch (_) {} resolve(v); };
-    s.setTimeout(ms, () => fin({ path, code: 0, note: 'tidak menjawab' }));
-    const send = (auth) => { s.write('DESCRIBE ' + url + ' RTSP/1.0\r\nCSeq: ' + (cseq++) + '\r\nAccept: application/sdp\r\nUser-Agent: bardi-monitor\r\n' + (auth ? 'Authorization: ' + auth + '\r\n' : '') + '\r\n'); };
-    s.on('connect', () => send(null));
-    s.on('error', () => fin({ path, code: 0, note: 'koneksi gagal' }));
-    s.on('close', () => fin({ path, code: 0, note: 'koneksi diputus' }));
-    s.on('data', (d) => {
-      buf += d.toString('latin1');
-      if (buf.indexOf('\r\n\r\n') < 0) return;
-      const m = /^RTSP\/1\.\d (\d{3})/.exec(buf);
-      if (!m) return fin({ path, code: 0, note: 'jawaban bukan RTSP' });
-      const code = parseInt(m[1], 10);
-      if (code === 401 && stage === 0 && user) {
-        stage = 1;
-        const dg = /WWW-Authenticate:\s*Digest\s+([^\r\n]+)/i.exec(buf);
-        const bs = /WWW-Authenticate:\s*Basic/i.test(buf);
-        buf = '';
-        if (dg) {
-          const a = {}; dg[1].replace(/(\w+)="?([^",]*)"?/g, (_, k, v) => { a[k.toLowerCase()] = v; });
-          const ha1 = md5(user + ':' + a.realm + ':' + pass), ha2 = md5('DESCRIBE:' + url);
-          const resp = md5(ha1 + ':' + a.nonce + ':' + ha2);
-          return send('Digest username="' + user + '", realm="' + a.realm + '", nonce="' + a.nonce + '", uri="' + url + '", response="' + resp + '"');
-        }
-        if (bs) return send('Basic ' + Buffer.from(user + ':' + pass).toString('base64'));
-        return fin({ path, code: 401, note: 'butuh sandi' });
-      }
-      if (code === 200) { const sdp = /m=video[^\r\n]*/i.exec(buf); return fin({ path, code, note: 'BERHASIL' + (sdp ? ' (' + sdp[0].trim() + ')' : '') }); }
-      fin({ path, code, note: code === 401 ? 'username/sandi salah' : code === 404 ? 'path salah' : 'kode ' + code });
-    });
-  });
-}
-async function rtspPaths(host, port, user, pass) {
-  port = parseInt(port, 10) || 554;
-  const results = [];
-  for (const p of RTSP_PATHS) results.push(await rtspDescribe(host, port, p, user, pass, 3000));
-  return { ok: true, host, port, results, found: results.filter((r) => r.code === 200).map((r) => r.path) };
 }
 
 // 1b) Pindai jaringan (cepat, dua tahap) - pengganti pencarian "berteriak" yang sering tidak sampai lewat Wi-Fi/AP.
@@ -452,4 +436,4 @@ function createOnvifManager({ dir, log, probeFn, timing }) {
   };
 }
 
-module.exports = { createOnvifManager, rtspPaths, probe, isPrivateIPv4, mapError, noCreds, scanPorts, sweep, discover, parseDiscovered, classifyPort };
+module.exports = { createOnvifManager, probe, isPrivateIPv4, mapError, noCreds, scanPorts, sweep, discover, parseDiscovered, classifyPort };
