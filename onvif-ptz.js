@@ -56,6 +56,13 @@ function discoverAbs(cam) {
     } catch (_) { if (!done) { done = true; clearTimeout(t); resolve(null); } }
   });
 }
+const NOTIMPL = /not implemented|optional action|ActionNotSupported|not supported|no such/i;
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const getPos = (cam) => new Promise((resolve) => {
+  const t = setTimeout(() => resolve(null), 2500);
+  try { cam.getStatus({}, (err, s) => { clearTimeout(t); resolve(err || !s || !s.position ? null : { x: Number(s.position.x), y: Number(s.position.y), zoom: Number(s.position.zoom) }); }); }
+  catch (_) { clearTimeout(t); resolve(null); }
+});
 const fr = (v, r) => Math.max(0, Math.min(1, (Number(v) - r[0]) / (r[1] - r[0])));
 const unfr = (f, r) => r[0] + Math.max(0, Math.min(1, Number(f))) * (r[1] - r[0]);
 
@@ -196,6 +203,37 @@ function createPtz({ getTarget, log, camClass, connectTimeout = 6000, idleMs = 6
     }
   }
 
+  const toTgt = (p, rg) => { const t = {}; if (p && p.x !== undefined && p.y !== undefined && isFinite(Number(p.x)) && isFinite(Number(p.y))) { t.x = unfr(p.x, rg.rx); t.y = unfr(p.y, rg.ry); } if (p && p.zoom !== undefined && isFinite(Number(p.zoom))) t.zoom = unfr(p.zoom, rg.rz); return t; };
+  const absBroken = new Set(); // kamera yang menjawab "Optional Action Not Implemented" untuk AbsoluteMove
+  const loops = new Map(); // id -> { target, rg } (gerak bertahap yang sedang berjalan)
+
+  // Cadangan untuk kamera yang tidak punya AbsoluteMove: gerak biasa (ContinuousMove) sambil membaca posisi (GetStatus),
+  // berhenti begitu posisi sampai di target. Target boleh diubah selagi berjalan (loop.target).
+  async function steer(id, cam, loop) {
+    const rg = loop.rg; const t0 = Date.now(); let lastPos = null, lastMoveT = Date.now(), everMoved = false, worse = 0, lastErr = null;
+    for (;;) {
+      if (Date.now() - t0 > 25000) { await stop(id); return { ok: true, note: 'batas waktu' }; }
+      const pos = await getPos(cam);
+      if (!pos || !isFinite(pos.x) || !isFinite(pos.y)) { await stop(id); return { ok: false, error: 'Kamera tidak melaporkan posisinya, slider tidak bisa dipakai di kamera ini' }; }
+      const tg = loop.target; const v = { x: 0, y: 0, zoom: 0 }; let errN = 0;
+      const axis = (k, tv, r) => {
+        if (tv === undefined || !isFinite(pos[k])) return;
+        const w = r[1] - r[0]; const e = tv - pos[k]; errN = Math.max(errN, Math.abs(e) / w);
+        if (Math.abs(e) > 0.025 * w) v[k] = Math.sign(e) * Math.min(0.6, Math.max(0.15, (Math.abs(e) / w) * 2));
+      };
+      axis('x', tg.x, rg.rx); axis('y', tg.y, rg.ry); axis('zoom', tg.zoom, rg.rz);
+      if (!v.x && !v.y && !v.zoom) { await stop(id); return { ok: true }; }
+      if (lastPos) { const d = Math.abs(pos.x - lastPos.x) + Math.abs(pos.y - lastPos.y) + (isFinite(pos.zoom) && isFinite(lastPos.zoom) ? Math.abs(pos.zoom - lastPos.zoom) : 0); if (d > 0.002) { everMoved = true; lastMoveT = Date.now(); } }
+      if (Date.now() - lastMoveT > 1800) { await stop(id); return everMoved ? { ok: true, note: 'mentok' } : { ok: false, error: 'Posisi kamera tidak berubah saat digerakkan, slider tidak bisa dipakai di kamera ini' }; }
+      if (lastErr !== null && everMoved && errN > lastErr + 0.02) worse++; else worse = 0;
+      if (worse >= 4) { await stop(id); return { ok: false, error: 'Arah gerak tidak cocok dengan posisi yang dilaporkan kamera' }; }
+      lastErr = errN; lastPos = pos;
+      const r = await move(id, v);
+      if (!r.ok) return r;
+      await sleepMs(220);
+    }
+  }
+
   async function moveToNow(id, p) {
     const hasPT = p && p.x !== undefined && p.y !== undefined && isFinite(Number(p.x)) && isFinite(Number(p.y));
     const hasZ = p && p.zoom !== undefined && isFinite(Number(p.zoom));
@@ -203,20 +241,28 @@ function createPtz({ getTarget, log, camClass, connectTimeout = 6000, idleMs = 6
     try {
       const cam = await connect(id);
       const info = await absOf(id, cam);
-      const { rx, ry, rz } = rangesOf(info);
-      const base = {};
-      if (hasPT) { base.x = unfr(p.x, rx); base.y = unfr(p.y, ry); }
-      if (hasZ) base.zoom = unfr(p.zoom, rz);
-      if (hasPT && !hasZ) base.onlySendPanTilt = true; else if (hasZ && !hasPT) base.onlySendZoom = true;
-      const list = [];
-      if (info && (info.xyspace || info.zoomspace)) list.push({ xyspace: info.xyspace, zoomspace: info.zoomspace });
-      list.push({});
-      let lastErr = null;
-      for (let k = 0; k < list.length; k++) {
-        try { await call(cam, 'absoluteMove', Object.assign({}, base, list[k])); return { ok: true }; }
-        catch (e) { lastErr = e; if (log) log('WARN', `PTZ ${id}: posisi langsung cara ${k + 1}/${list.length} ditolak: ${String(e && e.message).slice(0, 200)}`); if (!SPACE_ERR.test(String(e && e.message))) break; }
+      const rg = rangesOf(info);
+      const tg0 = getTarget(id); const key = id + '|' + (tg0 ? `${tg0.host}:${tg0.port}` : '');
+      if (!absBroken.has(key)) {
+        const base = toTgt(p, rg);
+        if (hasPT && !hasZ) base.onlySendPanTilt = true; else if (hasZ && !hasPT) base.onlySendZoom = true;
+        const list = [];
+        if (info && (info.xyspace || info.zoomspace)) list.push({ xyspace: info.xyspace, zoomspace: info.zoomspace });
+        list.push({});
+        let lastErr = null;
+        for (let k = 0; k < list.length; k++) {
+          try { await call(cam, 'absoluteMove', Object.assign({}, base, { x: base.x, y: base.y, zoom: base.zoom }, list[k])); return { ok: true }; }
+          catch (e) { lastErr = e; if (log) log('WARN', `PTZ ${id}: posisi langsung cara ${k + 1}/${list.length} ditolak: ${String(e && e.message).slice(0, 200)}`); if (!SPACE_ERR.test(String(e && e.message)) && !NOTIMPL.test(String(e && e.message))) break; }
+        }
+        if (lastErr && NOTIMPL.test(String(lastErr.message || lastErr))) {
+          absBroken.add(key);
+          if (log) log('INFO', `PTZ ${id}: kamera tidak punya AbsoluteMove; slider memakai gerak bertahap sambil membaca posisi (GetStatus)`);
+        } else throw lastErr || new Error('Posisi langsung gagal');
       }
-      throw lastErr || new Error('Posisi langsung gagal');
+      const loop = { target: toTgt(p, rg), rg };
+      loops.set(id, loop);
+      try { return await steer(id, cam, loop); }
+      finally { loops.delete(id); stop(id).catch(() => {}); }
     } catch (e) {
       conns.delete(id);
       return { ok: false, noPtz: !!e.noPtz, error: String(e.message || e).slice(0, 160) };
@@ -226,6 +272,8 @@ function createPtz({ getTarget, log, camClass, connectTimeout = 6000, idleMs = 6
   const abBusy = new Map();
   async function moveTo(id, p) {
     if (!ID_RE.test(String(id))) return { ok: false, error: 'ID kamera tidak valid' };
+    const lp = loops.get(id);
+    if (lp) { Object.assign(lp.target, toTgt(p, lp.rg)); return { ok: true, queued: true }; } // gerak bertahap sedang jalan: cukup ganti targetnya
     const b = abBusy.get(id);
     if (b) { b.pending = Object.assign({}, b.pending || {}, p || {}); return { ok: true, queued: true }; }
     abBusy.set(id, { pending: null });
