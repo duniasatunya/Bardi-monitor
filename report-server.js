@@ -509,7 +509,7 @@ function startReportServer(opts) {
         let body; try { body = await readJson(req); } catch (e) { return json(res, { ok: false, error: 'Data tidak valid.' }); }
         if (p === '/api/onvif/save') return json(res, onvif.upsert(body));
         if (p === '/api/onvif/delete') return json(res, onvif.remove(body.id));
-        if (p === '/api/onvif/ptz') { const id = String(body.id || ''); return json(res, body.action === 'stop' ? await ptz.stop(id) : await ptz.move(id, body)); }
+        if (p === '/api/onvif/ptz') { const id = String(body.id || ''); if (body.action === 'status') return json(res, await ptz.status(id)); if (body.action === 'abs') return json(res, await ptz.moveTo(id, { x: body.x, y: body.y, zoom: body.zoom })); return json(res, body.action === 'stop' ? await ptz.stop(id) : await ptz.move(id, body)); }
         if (p === '/api/onvif/diag') return json(res, await onvifLive.diag(String(body.id || ''), body.quality));
         if (p === '/api/onvif/live/stop') { onvifLive.stop(String(body.id || ''), 'ditutup penonton'); return json(res, { ok: true }); }
         if (p === '/api/onvif/live/start') {

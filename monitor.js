@@ -32,6 +32,10 @@ const DRY = args.has('--dry');
 const LOGIN = args.has('--login');
 const KIOSK = args.has('--kiosk'); // mode kios: layar penuh tanpa tombol silang
 const FULL = args.has('--fullscreen'); // layar penuh ala F11 (tanpa tab/address bar)
+// Bawaan: web IPC Bardi TIDAK dibuka; jendela hanya menampilkan tulisan "PC ini tidak boleh dimatikan".
+// Tambahkan --bardi (atau --login) untuk membuka web IPC Bardi seperti dulu (pemantauan portal Bardi ikut aktif).
+const BARDI = args.has('--bardi') || args.has('--login');
+const PESAN_HTML = '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Bardi Monitor</title><style>html,body{margin:0;height:100%;cursor:none}body{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;background:linear-gradient(160deg,#0b2a3a,#0f7c8a);color:#fff;font-family:"Segoe UI",Arial,sans-serif;padding:4vw;box-sizing:border-box}h1{font-size:6vw;font-weight:800;line-height:1.15;margin:0}p{font-size:3vw;margin:2.5vh 0 0;opacity:.9}</style></head><body><h1>PC ini tidak boleh dimatikan</h1><p>Harus menyala 24 jam sehari, 7 hari seminggu</p></body></html>';
 const STATE = { dry: DRY, cams: {} };   // status terkini tiap kamera, dibaca server laporan
 
 // Selector memakai potongan nama class (akhiran hash Next.js bisa berubah saat Bardi update)
@@ -314,7 +318,8 @@ async function monitor(page) {
     permissions: [],
   });
   const page = ctx.pages()[0] || (await ctx.newPage());
-  await page.goto(CFG.url, { waitUntil: 'domcontentloaded' });
+  if (BARDI) await page.goto(CFG.url, { waitUntil: 'domcontentloaded' });
+  else await page.goto('data:text/html;charset=utf-8,' + encodeURIComponent(PESAN_HTML));
 
   if (LOGIN) {
     log('INFO', 'Mode login: scan QR di jendela browser, pastikan halaman kamera tampil, lalu TUTUP jendela browser.');
@@ -322,14 +327,51 @@ async function monitor(page) {
     log('INFO', 'Profil tersimpan. Jalankan lagi tanpa --login.');
     return;
   }
+  if (BARDI) {
   await ctx.addInitScript((css) => {
     const add = () => { const st = document.createElement('style'); st.textContent = css; (document.head || document.documentElement).appendChild(st); };
     if (document.documentElement) add(); else document.addEventListener('DOMContentLoaded', add);
   }, LIGHT_CSS);
   await page.addStyleTag({ content: LIGHT_CSS }).catch(() => {});
+  }
+
+  // Layar penuh bertuliskan "PC ini tidak boleh dimatikan" menutupi halaman web IPC Bardi (halamannya tetap jalan di belakang,
+  // jadi pemantauan dan klik Retry tidak terganggu). Pesan hanya tampil selama ada kotak kamera; kalau kotak kamera tidak ada
+  // (misalnya sesi logout dan perlu scan QR) pesan disembunyikan supaya QR terlihat. Ctrl+Shift+Alt+B = sembunyikan/tampilkan manual.
+  const PESAN = () => {
+    const ID = 'bm-pesan-nyala';
+    let manualHide = false;
+    const build = () => {
+      if (document.getElementById(ID) || !(document.body || document.documentElement)) return;
+      const d = document.createElement('div');
+      d.id = ID;
+      d.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;background:linear-gradient(160deg,#0b2a3a,#0f7c8a);color:#fff;font-family:"Segoe UI",Arial,sans-serif;padding:4vw;box-sizing:border-box;pointer-events:none;';
+      const a = document.createElement('div'); a.textContent = 'PC ini tidak boleh dimatikan';
+      a.style.cssText = 'font-size:6vw;font-weight:800;line-height:1.15;letter-spacing:.01em;';
+      const b = document.createElement('div'); b.textContent = 'Harus menyala 24 jam sehari, 7 hari seminggu';
+      b.style.cssText = 'font-size:3vw;margin-top:2.5vh;opacity:.9;';
+      d.appendChild(a); d.appendChild(b);
+      (document.body || document.documentElement).appendChild(d);
+    };
+    const tick = () => {
+      build();
+      const d = document.getElementById(ID); if (!d) return;
+      const adaKamera = !!document.querySelector('[class*="gridShow_common-grid-item"] [class*="device-name"]');
+      d.style.display = (adaKamera && !manualHide) ? 'flex' : 'none';
+    };
+    document.addEventListener('keydown', (e) => { if (e.ctrlKey && e.shiftKey && e.altKey && (e.key === 'B' || e.key === 'b')) { manualHide = !manualHide; tick(); } }, true);
+    setInterval(tick, 1000);
+    document.addEventListener('DOMContentLoaded', tick);
+  };
+  try {
+    if (BARDI && !process.argv.includes('--tanpa-pesan')) {
+      await ctx.addInitScript(PESAN);
+      await page.evaluate(PESAN).catch(() => {});
+    }
+  } catch (e) { log('WARN', `pesan layar tidak aktif: ${e.message}`); }
 
   // Tampilan kustom halaman Bardi (logo/tulisan header + kustom.css). Gagal = diabaikan, pemantauan tetap jalan.
-  try {
+  if (BARDI) try {
     const kustom = require('./kustom-header').build(__dirname);
     if (kustom.css) {
       await ctx.addInitScript((css) => {
@@ -396,7 +438,11 @@ async function monitor(page) {
     process.exit(0);
   };
   startReportServer({ dir: __dirname, csvFile: CFG.csvFile, floorsFile: CFG.floorsFile, getState: () => STATE, log, restart, stop });
-  log('INFO', `Monitor jalan${DRY ? ' (DRY-RUN)' : ''}. Pastikan grid kamera yang mau dipantau sudah tampil di halaman.`);
   ctx.on('close', () => { log('INFO', 'Browser ditutup, monitor berhenti.'); process.exit(0); });
+  if (!BARDI) {
+    log('INFO', 'Mode tulisan saja: web IPC Bardi tidak dibuka, pemantauan portal Bardi nonaktif (data ONVIF tetap jalan). Pakai --bardi untuk membukanya lagi.');
+    await new Promise(() => {}); // tetap hidup (server laporan, rekaman, dll jalan di proses ini)
+  }
+  log('INFO', `Monitor jalan${DRY ? ' (DRY-RUN)' : ''}. Pastikan grid kamera yang mau dipantau sudah tampil di halaman.`);
   await monitor(page);
 })().catch((e) => { log('FATAL', e.stack || e.message); process.exit(1); });

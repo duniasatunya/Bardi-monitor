@@ -30,6 +30,35 @@ function discover(cam) {
   });
 }
 
+// ---- posisi langsung (slider): AbsoluteMove + baca posisi (GetStatus) ----
+const numOf = (v) => { const n = parseFloat(v); return isFinite(n) ? n : null; };
+function rangeIn(block, tag) { // <tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>
+  const m = new RegExp('<(?:\\w+:)?' + tag + '>([\\s\\S]*?)</(?:\\w+:)?' + tag + '>', 'i').exec(block || '');
+  if (!m) return null;
+  const mn = /<(?:\w+:)?Min>\s*([^<\s]+)/i.exec(m[1]); const mx = /<(?:\w+:)?Max>\s*([^<\s]+)/i.exec(m[1]);
+  const a = mn && numOf(mn[1]); const b = mx && numOf(mx[1]);
+  return (a !== null && b !== null && b > a) ? [a, b] : null;
+}
+function discoverAbs(cam) {
+  return new Promise((resolve) => {
+    let done = false;
+    const t = setTimeout(() => { if (!done) { done = true; resolve(null); } }, 3000);
+    try {
+      cam.getNodes((err, nodes, xml) => {
+        if (done) return; done = true; clearTimeout(t);
+        if (err || !xml) return resolve(null);
+        const x = String(xml);
+        const pt = /<(?:\w+:)?AbsolutePanTiltPositionSpace>([\s\S]*?)<\/(?:\w+:)?AbsolutePanTiltPositionSpace>/i.exec(x);
+        const zz = /<(?:\w+:)?AbsoluteZoomPositionSpace>([\s\S]*?)<\/(?:\w+:)?AbsoluteZoomPositionSpace>/i.exec(x);
+        const uri = (b) => { const m = b && /<(?:\w+:)?URI>\s*([^<\s]+)/i.exec(b[1]); return m ? m[1] : undefined; };
+        resolve({ has: !!(pt || zz), xyspace: uri(pt), zoomspace: uri(zz), xr: pt && rangeIn(pt[1], 'XRange'), yr: pt && rangeIn(pt[1], 'YRange'), zr: zz && rangeIn(zz[1], 'XRange') });
+      });
+    } catch (_) { if (!done) { done = true; clearTimeout(t); resolve(null); } }
+  });
+}
+const fr = (v, r) => Math.max(0, Math.min(1, (Number(v) - r[0]) / (r[1] - r[0])));
+const unfr = (f, r) => r[0] + Math.max(0, Math.min(1, Number(f))) * (r[1] - r[0]);
+
 
 function createPtz({ getTarget, log, camClass, connectTimeout = 6000, idleMs = 600000, safetyMs = 2500 }) {
   const CamC = camClass || Cam;
@@ -135,7 +164,78 @@ function createPtz({ getTarget, log, camClass, connectTimeout = 6000, idleMs = 6
     }
   }
 
-  return { move, stop, stopAll: () => { for (const id of [...timers.keys()]) stop(id).catch(() => {}); } };
+  // Posisi langsung. Nilai slider 0..1 (0.5 = tengah) diubah ke jangkauan yang dilaporkan kamera (biasanya -1..1).
+  const absInfo = new Map();
+  async function absOf(id, cam) {
+    const tg = getTarget(id); const key = id + '|' + (tg ? `${tg.host}:${tg.port}` : '');
+    if (!absInfo.has(key)) {
+      const d = (await discoverAbs(cam)) || { has: false };
+      if (log) log('INFO', `PTZ ${id}: posisi langsung: ${d.has ? 'didukung' : 'tidak terdaftar di kamera'}; jangkauan pan=${JSON.stringify(d.xr || null)} tilt=${JSON.stringify(d.yr || null)} zoom=${JSON.stringify(d.zr || null)}`);
+      absInfo.set(key, d);
+    }
+    return absInfo.get(key);
+  }
+  const rangesOf = (d) => ({ rx: (d && d.xr) || [-1, 1], ry: (d && d.yr) || [-1, 1], rz: (d && d.zr) || [0, 1] });
+
+  async function status(id) {
+    if (!ID_RE.test(String(id))) return { ok: false, error: 'ID kamera tidak valid' };
+    try {
+      const cam = await connect(id);
+      const info = await absOf(id, cam);
+      const { rx, ry, rz } = rangesOf(info);
+      const st = await new Promise((resolve) => {
+        const t = setTimeout(() => resolve(null), 3000);
+        try { cam.getStatus({}, (err, s) => { clearTimeout(t); resolve(err ? null : s); }); } catch (_) { clearTimeout(t); resolve(null); }
+      });
+      const pos = st && st.position;
+      const read = !!(pos && isFinite(Number(pos.x)) && isFinite(Number(pos.y)));
+      return { ok: true, read, abs: !!(info && info.has), pan: read ? fr(pos.x, rx) : 0.5, tilt: read ? fr(pos.y, ry) : 0.5, zoom: pos && isFinite(Number(pos.zoom)) ? fr(pos.zoom, rz) : 0 };
+    } catch (e) {
+      conns.delete(id);
+      return { ok: false, noPtz: !!e.noPtz, error: String(e.message || e).slice(0, 160) };
+    }
+  }
+
+  async function moveToNow(id, p) {
+    const hasPT = p && p.x !== undefined && p.y !== undefined && isFinite(Number(p.x)) && isFinite(Number(p.y));
+    const hasZ = p && p.zoom !== undefined && isFinite(Number(p.zoom));
+    if (!hasPT && !hasZ) return { ok: false, error: 'Tidak ada posisi yang dikirim' };
+    try {
+      const cam = await connect(id);
+      const info = await absOf(id, cam);
+      const { rx, ry, rz } = rangesOf(info);
+      const base = {};
+      if (hasPT) { base.x = unfr(p.x, rx); base.y = unfr(p.y, ry); }
+      if (hasZ) base.zoom = unfr(p.zoom, rz);
+      if (hasPT && !hasZ) base.onlySendPanTilt = true; else if (hasZ && !hasPT) base.onlySendZoom = true;
+      const list = [];
+      if (info && (info.xyspace || info.zoomspace)) list.push({ xyspace: info.xyspace, zoomspace: info.zoomspace });
+      list.push({});
+      let lastErr = null;
+      for (let k = 0; k < list.length; k++) {
+        try { await call(cam, 'absoluteMove', Object.assign({}, base, list[k])); return { ok: true }; }
+        catch (e) { lastErr = e; if (log) log('WARN', `PTZ ${id}: posisi langsung cara ${k + 1}/${list.length} ditolak: ${String(e && e.message).slice(0, 200)}`); if (!SPACE_ERR.test(String(e && e.message))) break; }
+      }
+      throw lastErr || new Error('Posisi langsung gagal');
+    } catch (e) {
+      conns.delete(id);
+      return { ok: false, noPtz: !!e.noPtz, error: String(e.message || e).slice(0, 160) };
+    }
+  }
+  // Satu perintah posisi per kamera dalam satu waktu; yang datang selagi sibuk digabung dan dikirim sesudahnya (yang terbaru menang).
+  const abBusy = new Map();
+  async function moveTo(id, p) {
+    if (!ID_RE.test(String(id))) return { ok: false, error: 'ID kamera tidak valid' };
+    const b = abBusy.get(id);
+    if (b) { b.pending = Object.assign({}, b.pending || {}, p || {}); return { ok: true, queued: true }; }
+    abBusy.set(id, { pending: null });
+    let r;
+    try { r = await moveToNow(id, p); }
+    finally { const x = abBusy.get(id); abBusy.delete(id); if (x && x.pending) setImmediate(() => { moveTo(id, x.pending).catch(() => {}); }); }
+    return r;
+  }
+
+  return { move, stop, status, moveTo, stopAll: () => { for (const id of [...timers.keys()]) stop(id).catch(() => {}); } };
 }
 
 module.exports = { createPtz };
