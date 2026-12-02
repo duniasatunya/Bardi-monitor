@@ -264,6 +264,8 @@ function startReportServer(opts) {
   const rekamanApi = createRekamanApi({ rec: rekam24, rootDir: dir, ffmpegPath: opts.ffmpegPath, log });
   const { createClipStore, page: clipPage, MAX_ITEM_CHARS: CLIP_MAX } = require('./papan-klip');
   const CLIP_PAGE = clipPage(BASE_CSS);
+  const PERFORMA_PAGE = require('./performa-page').page();
+  const sysStats = require('./sys-stats').createSysStats({ log });
   const clip = createClipStore({ dir, log, file: opts.clipFile });
   const readBigJson = (req, max) => new Promise((resolve, reject) => {
     const chunks = []; let n = 0;
@@ -444,6 +446,8 @@ function startReportServer(opts) {
       if (p === '/onvif') return send(res, 200, 'text/html; charset=utf-8', ONVIF_PAGE);
       if (p === '/multiview') return send(res, 200, 'text/html; charset=utf-8', MULTIVIEW_PAGE);
       if (p === '/klip') return send(res, 200, 'text/html; charset=utf-8', CLIP_PAGE);
+      if (p === '/performa') return send(res, 200, 'text/html; charset=utf-8', PERFORMA_PAGE);
+      if (p === '/api/performa') return send(res, 200, 'application/json; charset=utf-8', JSON.stringify(sysStats.snapshot()), { 'Cache-Control': 'no-store' });
       if (p === '/api/klip/list' || p === '/api/klip/add' || p === '/api/klip/get' || p === '/api/klip/delete') {
         if (req.method !== 'POST') return send(res, 405, 'text/plain; charset=utf-8', 'Gunakan POST');
         const origin = req.headers.origin;
@@ -509,7 +513,7 @@ function startReportServer(opts) {
         let body; try { body = await readJson(req); } catch (e) { return json(res, { ok: false, error: 'Data tidak valid.' }); }
         if (p === '/api/onvif/save') return json(res, onvif.upsert(body));
         if (p === '/api/onvif/delete') return json(res, onvif.remove(body.id));
-        if (p === '/api/onvif/ptz') { const id = String(body.id || ''); if (body.action === 'status') return json(res, await ptz.status(id)); if (body.action === 'abs') return json(res, await ptz.moveTo(id, { x: body.x, y: body.y, zoom: body.zoom })); return json(res, body.action === 'stop' ? await ptz.stop(id) : await ptz.move(id, body)); }
+        if (p === '/api/onvif/ptz') { const id = String(body.id || ''); return json(res, body.action === 'stop' ? await ptz.stop(id) : await ptz.move(id, body)); }
         if (p === '/api/onvif/diag') return json(res, await onvifLive.diag(String(body.id || ''), body.quality));
         if (p === '/api/onvif/live/stop') { onvifLive.stop(String(body.id || ''), 'ditutup penonton'); return json(res, { ok: true }); }
         if (p === '/api/onvif/live/start') {

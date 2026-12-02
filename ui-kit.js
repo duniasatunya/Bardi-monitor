@@ -210,6 +210,7 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>',
   clip: '<rect x="5.5" y="4.5" width="13" height="16.5" rx="2.5"/><path d="M9 4.5h6v3H9z"/><path d="M9 12h6M9 16h4"/>',
   monitor: '<rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/>',
+  perf: '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>',
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
   download: '<path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>',
   file: '<path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h6"/>',
@@ -508,6 +509,7 @@ const commonSheets = `
 <div class="sh-b"><div class="rows">
 <a class="rowi" href="/klip">${icon('clip', 'l')}<span class="grow"><span class="t1">Papan klip</span><span class="t2">Titip teks dan catatan</span></span>${icon('next', 's')}</a>
 <a class="rowi" href="/vmix">${icon('live', 'l')}<span class="grow"><span class="t1">Link vMix</span><span class="t2">Stream bersih per kamera untuk vMix</span></span>${icon('next', 's')}</a>
+<a class="rowi" href="/performa">${icon('perf', 'l')}<span class="grow"><span class="t1">Performa PC</span><span class="t2">CPU, memori, disk, jaringan, GPU</span></span>${icon('next', 's')}</a>
 <a class="rowi" href="/layar" target="_blank" rel="noopener">${icon('monitor', 'l')}<span class="grow"><span class="t1">Lihat layar PC</span><span class="t2">Buka di tab baru (hanya melihat)</span></span>${icon('next', 's')}</a>
 <button class="rowi" type="button" id="moreUpd">${icon('update', 'l')}<span class="grow"><span class="t1">Pembaruan</span><span class="t2" id="moreUpdV">Cek versi terbaru dari GitHub</span></span>${icon('next', 's')}</button>
 <button class="rowi" type="button" id="moreRst">${icon('refresh', 'l')}<span class="grow"><span class="t1" id="moreRstT">Mulai ulang program</span><span class="t2" id="moreRstS">Tutup lalu jalankan lagi otomatis (rekaman terputus sebentar)</span></span></button>
@@ -866,7 +868,7 @@ function dsKit() {
       }).catch(function () { $('stopMsg').textContent = 'Gagal menghubungi PC. Coba lagi.'; reset('Coba lagi'); });
     });
     // Cari / perintah (Ctrl+K)
-    var base = [['Beranda', '/displaycostum.html', 'home'], ['Live (Multiview)', '/multiview', 'live'], ['Rekaman', '/rekaman', 'history'], ['Kamera ONVIF', '/onvif', 'cam'], ['Papan klip', '/klip', 'clip'], ['Lihat layar PC', '/layar', 'monitor'], ['Unduh PDF', '/report.pdf', 'file'], ['Keluar', '/logout', 'logout']];
+    var base = [['Beranda', '/displaycostum.html', 'home'], ['Live (Multiview)', '/multiview', 'live'], ['Rekaman', '/rekaman', 'history'], ['Kamera ONVIF', '/onvif', 'cam'], ['Papan klip', '/klip', 'clip'], ['Performa PC', '/performa', 'perf'], ['Lihat layar PC', '/layar', 'monitor'], ['Unduh PDF', '/report.pdf', 'file'], ['Keluar', '/logout', 'logout']];
     function drawCmd() {
       var q = $('cmdq').value.trim().toLowerCase(), h = '', n = 0;
       var extra = (o.search ? o.search(q) : []) || [];
