@@ -19,8 +19,7 @@ Lalu ambil perintah isian dari **Beranda > Portal Bardi > Pengaturan > Perintah 
 Tekan Home di TV, pilih **Bardi TV > Selalu**. Setelah itu baru jalankan `2-matikan-launcher-tahap2.bat`.
 
 ## E. Pertama kali
-- Mode Kamar: halaman login program muncul sekali. Colok keyboard USB, login dengan akun yang punya hak Multiview. Login tersimpan.
-- Mode Outdoor: kalau IPC Bardi minta QR, QR dikirim ke Telegram dan ke Beranda.
+- Saat TV menyala langsung membuka IPC Bardi. Kalau IPC Bardi minta QR, QR dikirim ke Telegram dan ke Beranda.
 - Setelah itu setiap TV menyala: Tailscale lebih dulu, lalu aplikasi membuka mode terakhir otomatis. Tombol Kembali di remote = ke menu pilih mode.
 
 ## Catatan

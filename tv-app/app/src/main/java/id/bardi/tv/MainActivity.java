@@ -20,7 +20,10 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.net.Uri;
+import android.net.http.SslError;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -55,14 +58,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Bardi TV: layar utama TV (HOME). Urutan saat TV menyala:
- * 1) tunggu Tailscale dan program pusat bisa dihubungi (layar loading), 2) buka mode terakhir.
- * Mode Outdoor = web IPC Bardi (dijaga seperti IPC Bardi.exe: refresh tile error, tutup tile mati, QR ke Telegram).
- * Mode Kamar = halaman multiview program (/multiview?kiosk=1), tanpa halaman lain.
- * Semua dilaporkan ke program pusat (Beranda > Portal Bardi).
+ * Bardi TV: layar utama TV (HOME). Saat TV menyala langsung membuka web IPC Bardi (tanpa menunggu apa pun).
+ * Dijaga seperti IPC Bardi.exe: refresh tile error, tutup tile mati, QR login dikirim ke Telegram.
+ * Dilaporkan ke program pusat (Beranda > Portal Bardi) lewat Tailscale yang jalan sendiri di latar.
  */
 public class MainActivity extends Activity {
-    static final String VERSI = "tv-1.1";
+    static final String VERSI = "tv-1.3";
     static final String URL_OUTDOOR = "https://ipc.bardi.co.id/";
     static final String UA_DESKTOP = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
@@ -70,7 +71,7 @@ public class MainActivity extends Activity {
     final Handler h = new Handler(Looper.getMainLooper());
     final ExecutorService jar = Executors.newSingleThreadExecutor(), tgEx = Executors.newSingleThreadExecutor(), dec = Executors.newSingleThreadExecutor();
     FrameLayout root, layar; LinearLayout menu; TextView info; WebView web; Kursor kursor;
-    Button btnOutdoor, btnKamar, btnAtur;
+    Button btnOutdoor, btnAtur;
     String ipcJs = "";
 
     boolean dalamWeb = false, halamanSiap = false, pusatSiap = false, laporJalan = false, membaca = false, mendekode = false;
@@ -114,9 +115,7 @@ public class MainActivity extends Activity {
         kf.isi(i.getStringExtra("server"), i.getStringExtra("kode"), i.getStringExtra("nama"));
     }
     void mulaiAwal() {
-        if (!kf.siap()) { tampilMenu(); tanyaPengaturan(); return; }
-        String m = kf.mode();
-        if (m.isEmpty()) tampilMenu(); else mulai(m);
+        mulai("outdoor");
     }
 
     // ---------- menu ----------
@@ -134,13 +133,11 @@ public class MainActivity extends Activity {
         TextView judul = new TextView(this);
         judul.setText("Pondok Pesantren Daarul Rahman Jakarta\nCCTV"); judul.setTextColor(Color.WHITE); judul.setTextSize(30); judul.setGravity(Gravity.CENTER);
         menu.addView(judul);
-        btnOutdoor = tombol("   Mode Outdoor   ", 0xFF1D4ED8, 26);
-        btnKamar = tombol("   Mode Kamar   ", 0xFF0F766E, 26);
+        btnOutdoor = tombol("   Buka IPC Bardi   ", 0xFF1D4ED8, 26);
         btnAtur = tombol("  Pengaturan  ", 0xFF475569, 18);
         btnOutdoor.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { mulai("outdoor"); } });
-        btnKamar.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { mulai("kamar"); } });
         btnAtur.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { tanyaPengaturan(); } });
-        menu.addView(btnOutdoor); menu.addView(btnKamar); menu.addView(btnAtur);
+        menu.addView(btnOutdoor); menu.addView(btnAtur);
         root.addView(menu, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
     void tanyaPengaturan() {
@@ -159,7 +156,7 @@ public class MainActivity extends Activity {
         dalamWeb = false; menunggu = null; halamanSiap = false; halamanInfo = "Di menu"; statusDasar = "membuka";
         tutupWeb();
         info.setVisibility(View.GONE); menu.setVisibility(View.VISIBLE);
-        ("kamar".equals(kf.mode()) ? btnKamar : btnOutdoor).requestFocus();
+        btnOutdoor.requestFocus();
         sembunyiBar();
     }
     void tutupWeb() {
@@ -170,13 +167,11 @@ public class MainActivity extends Activity {
 
     // ---------- urutan buka ----------
     void mulai(String mode) {
-        if (!kf.siap()) { tanyaPengaturan(); return; }
-        kf.mode(mode); modeAktif = mode;
+        kf.mode("outdoor"); modeAktif = "outdoor";
         tutupWeb(); dalamWeb = false; halamanSiap = false;
         menu.setVisibility(View.GONE);
-        info.setText("Menunggu Tailscale dan program pusat...\n\nTekan Kembali untuk ke menu."); info.setVisibility(View.VISIBLE);
-        halamanInfo = "Menunggu Tailscale"; statusDasar = "membuka";
-        menunggu = mode; mulaiTunggu = SystemClock.elapsedRealtime(); tLapor = 0;
+        statusDasar = "membuka"; tLapor = 0;
+        bukaWeb("outdoor");
     }
     void bukaWeb(String mode) {
         info.setVisibility(View.GONE);
@@ -193,8 +188,7 @@ public class MainActivity extends Activity {
             @Override public void onPageFinished(WebView v, String url) {
                 if (v != web) return;
                 halamanSiap = true;
-                if ("kamar".equals(modeAktif)) { statusDasar = "login"; halamanInfo = "Mode Kamar: multiview"; }
-                else { halamanInfo = "Mode Outdoor: IPC Bardi"; }
+                halamanInfo = "IPC Bardi";
                 v.requestFocus();
             }
             @Override public void onReceivedError(final WebView v, WebResourceRequest r, WebResourceError e) {
@@ -202,6 +196,15 @@ public class MainActivity extends Activity {
                 halamanSiap = false; statusDasar = "error";
                 halamanInfo = "Gagal membuka halaman: " + e.getDescription();
                 h.postDelayed(new Runnable() { @Override public void run() { if (web == v) { statusDasar = "membuka"; v.loadUrl(urlAktif); } } }, 5000);
+            }
+            // Sertifikat ipc.bardi.co.id tidak dipercaya TV lama (rantai sertifikat kurang) -> layar putih.
+            // Hanya host ini yang diloloskan; host lain tetap ditolak.
+            @Override public void onReceivedSslError(WebView v, SslErrorHandler hd, SslError e) {
+                String host = "";
+                try { host = Uri.parse(e.getUrl()).getHost(); } catch (Exception x) { }
+                if ("ipc.bardi.co.id".equalsIgnoreCase(host)) { hd.proceed(); return; }
+                hd.cancel();
+                halamanInfo = "Sertifikat ditolak: " + host;
             }
             @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
                 h.post(new Runnable() { @Override public void run() { if (dalamWeb) { String m = modeAktif; tutupWeb(); bukaWeb(m); } } });
@@ -215,7 +218,7 @@ public class MainActivity extends Activity {
         root.addView(layar, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         layar.post(new Runnable() { @Override public void run() { if (kursor != null && layar != null) { kursor.x = layar.getWidth() / 2f; kursor.y = layar.getHeight() / 2f; } } });
         dalamWeb = true; halamanSiap = false; pj = new Penjaga(); statusDasar = "membuka";
-        urlAktif = mode.equals("outdoor") ? URL_OUTDOOR : kf.server() + "/multiview?kiosk=1";
+        urlAktif = URL_OUTDOOR;
         web.loadUrl(urlAktif);
         web.requestFocus();
     }
@@ -224,9 +227,6 @@ public class MainActivity extends Activity {
     void tick() {
         long now = SystemClock.elapsedRealtime();
         if (kf.siap() && now - tLapor >= (pusatSiap ? 10000 : 3000)) { tLapor = now; lapor(); }
-        if (menunggu != null && web == null && (pusatSiap || ("outdoor".equals(menunggu) && now - mulaiTunggu > 90000))) {
-            String m = menunggu; menunggu = null; bukaWeb(m);
-        }
         if (dalamWeb && web != null && halamanSiap && "outdoor".equals(modeAktif)) {
             if (now - tTile >= 3000 && !membaca) { tTile = now; baca(); }
             if (now - tQr >= 5000 && !mendekode && (pj.jumlahTile == 0 || "qr".equals(pj.status))) { tQr = now; cekQr(); }
@@ -397,7 +397,7 @@ public class MainActivity extends Activity {
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         int k = e.getKeyCode();
         if (k == KeyEvent.KEYCODE_BACK) {
-            if (e.getAction() == KeyEvent.ACTION_UP && (dalamWeb || menunggu != null)) tampilMenu();
+            if (e.getAction() == KeyEvent.ACTION_UP && dalamWeb) tampilMenu();
             return true;
         }
         if (!dalamWeb || web == null || kursor == null || papanKetik(e)) return super.dispatchKeyEvent(e);
